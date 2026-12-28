@@ -462,10 +462,17 @@ public struct VODFilter: Hashable, Sendable {
     /// `genres` maps item IDs to genres.
     public func apply<Item: VODItem>(_ rows: [VODShelfRow<Item>], watched: Set<String> = [], genres: [String: String] = [:]) -> [Item] {
         var seen = Set<String>()
-        var items = rows.filter { category == nil || $0.title == category }.flatMap(\.items).filter { seen.insert($0.id).inserted }
-        if let decade { items = items.filter { $0.year.map { $0 >= decade && $0 < decade + 10 } == true } }
-        if let genre { items = items.filter { genres[$0.id] == genre } }
-        if unwatched { items = items.filter { !watched.contains($0.id) } }
+        var items: [Item] = []
+        for row in rows where category == nil || row.title == category {
+            for (index, item) in row.items.enumerated() {
+                if index.isMultiple(of: 128), Task.isCancelled { return [] }
+                guard seen.insert(item.id).inserted else { continue }
+                if let decade, item.year.map({ $0 >= decade && $0 < decade + 10 }) != true { continue }
+                if let genre, genres[item.id] != genre { continue }
+                if unwatched && watched.contains(item.id) { continue }
+                items.append(item)
+            }
+        }
         switch sort {
         case .featured: break
         case .recent: items.sort { ($0.addedDate ?? .distantPast) > ($1.addedDate ?? .distantPast) }
@@ -529,11 +536,17 @@ public enum VODShelf {
     /// Title matches, prefix matches first, capped.
     public static func search<Item: VODItem>(_ query: String, in items: [Item], limit: Int = 50) -> [Item] {
         let text = query.trimmingCharacters(in: .whitespaces)
-        guard text.count >= 2 else { return [] }
+        guard limit > 0, text.count >= 2 else { return [] }
+        let folded = text.lowercased()
         var prefix: [Item] = [], contains: [Item] = []
-        for item in items where item.title.localizedStandardContains(text) {
-            if item.title.lowercased().hasPrefix(text.lowercased()) { prefix.append(item) } else { contains.append(item) }
-            if prefix.count >= limit { break }
+        for (index, item) in items.enumerated() {
+            if index.isMultiple(of: 128), Task.isCancelled { return [] }
+            if item.title.lowercased().hasPrefix(folded) {
+                prefix.append(item)
+                if prefix.count >= limit { break }
+            } else if contains.count < limit, item.title.localizedStandardContains(text) {
+                contains.append(item)
+            }
         }
         return Array((prefix + contains).prefix(limit))
     }
@@ -555,26 +568,51 @@ public enum VODFormat {
 /// Copies of one movie or show (other qualities, languages) shown once.
 public enum VODCopies {
     /// The items to show, each shown item's folded copies by ID, and the
-    /// folded items by ID. Copies fold only within one source; the title the
-    /// others point at stands for them, else the first one listed.
+    /// folded items by ID. Copies fold only within one source: titles the AI
+    /// linked, and titles that are plainly the same (one TMDB id, or the same
+    /// title and year, as "EN - Dune (2021)" and "FR - Dune (2021)" are). The
+    /// title the others point at stands for them, else the first one listed.
     /// `rank` picks the lead among copies (lower is better, e.g. a copy in
     /// the user's language); ties go to the title the others point at.
     public static func fold<Item: VODItem & RawTitled>(_ items: [Item], copies: [String: String], rank: (Item) -> Int = { _ in 0 }) -> (shown: [Item], versions: [String: [String]], hidden: [String: Item]) {
-        guard !copies.isEmpty else { return (items, [:], [:]) }
-        var groups: [String: [Item]] = [:]
-        for item in items { groups[item.sourceID.uuidString + "|" + (copies[item.rawTitle] ?? item.rawTitle), default: []].append(item) }
+        // Union of the AI's links and the plain matches.
+        var parent = Array(items.indices)
+        func root(_ i: Int) -> Int { var i = i; while parent[i] != i { parent[i] = parent[parent[i]]; i = parent[i] }; return i }
+        func join(_ a: Int, _ b: Int) { let (x, y) = (root(a), root(b)); if x != y { parent[max(x, y)] = min(x, y) } }
+        var first: [String: Int] = [:]
+        for (index, item) in items.enumerated() {
+            let source = item.sourceID.uuidString + "|"
+            var keys = ["ai|" + source + (copies[item.rawTitle] ?? item.rawTitle)]
+            if let key = sameTitleKey(item) { keys.append(source + key) }
+            for key in keys {
+                if let other = first[key] { join(index, other) } else { first[key] = index }
+            }
+        }
+        var groups: [Int: [Item]] = [:]
+        for index in items.indices { groups[root(index), default: []].append(items[index]) }
         var shownIDs = Set<String>(), versions: [String: [String]] = [:], hidden: [String: Item] = [:]
-        for (key, members) in groups {
-            let root = key.split(separator: "|", maxSplits: 1).last.map(String.init) ?? ""
+        for members in groups.values {
+            let pointedAt = Set(members.compactMap { copies[$0.rawTitle] })
             let best = members.map(rank).min() ?? 0
             let leads = members.filter { rank($0) == best }
-            let lead = leads.first { $0.rawTitle == root } ?? leads[0]
+            let lead = leads.first { pointedAt.contains($0.rawTitle) } ?? leads[0]
             shownIDs.insert(lead.id)
             let others = members.filter { $0.id != lead.id }
             if !others.isEmpty { versions[lead.id] = others.map(\.id) }
             for other in others { hidden[other.id] = other }
         }
         return (items.filter { shownIDs.contains($0.id) }, versions, hidden)
+    }
+
+    /// One key for plainly the same title: its TMDB id, else its cleaned
+    /// title with a known year. Without a year, same-named titles stay apart.
+    static func sameTitleKey<Item: VODItem & RawTitled>(_ item: Item) -> String? {
+        if let id = item.tmdbID, id > 0 { return "tmdb|\(Item.self)|\(id)" }
+        let clean = VODTitle.clean(item.rawTitle)
+        guard let year = item.year ?? clean.year else { return nil }
+        let words = clean.title.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
+            .components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }.joined(separator: " ")
+        return words.isEmpty ? nil : "title|\(Item.self)|\(words)|\(year)"
     }
 }
 

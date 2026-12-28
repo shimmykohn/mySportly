@@ -236,3 +236,55 @@ public struct WatchLaterItem: Codable, Hashable, Sendable, Identifiable {
         items.filter { $0.kind == .show || !finished.contains($0.itemID) }.sorted { ($0.added, $0.itemID) > ($1.added, $1.itemID) }
     }
 }
+
+/// Movies of one series (prequels and sequels) found from titles alone:
+/// "Toy Story", "Toy Story 2", "Toy Story 3"; "Dune", "Dune: Part Two";
+/// "Rocky II". TMDB's collections, when available, are used instead.
+public enum VODFranchise {
+    private static let romans = ["ii": 2, "iii": 3, "iv": 4, "v": 5, "vi": 6, "vii": 7, "viii": 8, "ix": 9, "x": 10]
+    private static let ordinals = ["one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10]
+
+    /// The series name a title shares with its sequels, and whether the title
+    /// itself is marked as a later part. Nil for names too short to trust.
+    public static func base(_ title: String) -> (key: String, part: Bool)? {
+        var text = title
+        var part = false
+        // "Dune: Part Two", "Mission: Impossible - Fallout": the series is before the subtitle.
+        for separator in [": ", " - ", " – "] {
+            if let range = text.range(of: separator), text.distance(from: text.startIndex, to: range.lowerBound) >= 3 {
+                text = String(text[..<range.lowerBound]); part = true; break
+            }
+        }
+        var words = text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
+            .components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
+        // "Part 2", "Chapter Three", "Vol. 2", "2", "III" at the end.
+        while let last = words.last, words.count > 1 {
+            if Int(last).map({ (2...30).contains($0) }) == true || romans[last] != nil || ordinals[last] != nil && words.count > 2 && ["part", "chapter", "volume", "vol"].contains(words[words.count - 2]) {
+                words.removeLast(); part = true
+                if let marker = words.last, ["part", "chapter", "volume", "vol", "episode"].contains(marker), words.count > 1 { words.removeLast() }
+            } else { break }
+        }
+        if words.first == "the", words.count > 1 { words.removeFirst() }
+        let key = words.joined(separator: " ")
+        guard key.count >= 3, !(words.count == 1 && Int(key) != nil) else { return nil }
+        return (key, part)
+    }
+
+    /// Series with at least two different titles, one of them a later part,
+    /// by key, each sorted by year then title. Remakes alone don't make a series.
+    public static func groups(_ movies: [Movie]) -> [String: [Movie]] {
+        var byKey: [String: [(movie: Movie, part: Bool)]] = [:]
+        for movie in movies {
+            guard let base = base(movie.title) else { continue }
+            byKey[base.key, default: []].append((movie, base.part))
+        }
+        var result: [String: [Movie]] = [:]
+        for (key, members) in byKey where members.count >= 2 && members.contains(where: \.part)
+            && Set(members.map { $0.movie.title.lowercased() }).count >= 2 {
+            result[key] = members.map(\.movie).sorted {
+                ($0.year ?? Int.max, $0.title) < ($1.year ?? Int.max, $1.title)
+            }
+        }
+        return result
+    }
+}

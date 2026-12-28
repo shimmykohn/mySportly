@@ -86,6 +86,18 @@ import Testing
         let ranked = VODCopies.fold([french, english], copies: copies) { $0.id == "en" ? 0 : 2 }
         #expect(ranked.shown.map(\.id) == ["en"] && ranked.versions["en"] == ["fr"])
     }
+
+    @Test func sameTitleInOtherLanguagesGroupsWithoutAI() {
+        let english = Movie(id: "en", sourceID: source, providerID: "1", rawTitle: "EN - Dune (2021)", title: "Dune")
+        let french = Movie(id: "fr", sourceID: source, providerID: "2", rawTitle: "|FR| Dune (2021)", title: "Dune")
+        let translated = Movie(id: "de", sourceID: source, providerID: "3", rawTitle: "DE - Der Pate", title: "Der Pate", tmdbID: 238)
+        let original = Movie(id: "us", sourceID: source, providerID: "4", rawTitle: "EN - The Godfather", title: "The Godfather", tmdbID: 238)
+        let remake = Movie(id: "old", sourceID: source, providerID: "5", rawTitle: "EN - Dune (1984)", title: "Dune")
+        let undated = Movie(id: "x", sourceID: source, providerID: "6", rawTitle: "EN - Dune", title: "Dune")
+        let result = VODCopies.fold([english, french, translated, original, remake, undated], copies: [:]) { $0.id == "en" || $0.id == "us" ? 0 : 1 }
+        #expect(Set(result.shown.map(\.id)) == ["en", "us", "old", "x"], "Other years and undated titles stay apart")
+        #expect(result.versions["en"] == ["fr"] && result.versions["us"] == ["de"], "One TMDB id joins translated titles")
+    }
 }
 
 @Suite struct WatchLaterTests {
@@ -98,5 +110,28 @@ import Testing
         #expect(WatchLaterItem.key("m1") == "vod.later.m1")
         let movie = Movie(id: "x", sourceID: source, providerID: "1", rawTitle: "R", title: "Shown", year: 2020)
         #expect(WatchLaterItem(movie).kind == .movie && WatchLaterItem(movie).title == "Shown" && WatchLaterItem(movie).year == 2020)
+    }
+}
+
+@Suite struct VODFranchiseTests {
+    let source = UUID()
+    func movie(_ id: String, _ title: String, _ year: Int?) -> Movie {
+        Movie(id: id, sourceID: source, providerID: id, rawTitle: title, title: title, year: year)
+    }
+
+    @Test func findsSequelsFromTitles() {
+        let movies = [movie("3", "Toy Story 3", 2010), movie("1", "Toy Story", 1995), movie("2", "Toy Story 2", 1999),
+                      movie("d1", "Dune", 2021), movie("d2", "Dune: Part Two", 2024), movie("r", "Rocky II", 1979), movie("r1", "Rocky", 1976),
+                      movie("a", "Arrival", 2016), movie("m1", "Dune", 1984)]
+        let groups = VODFranchise.groups(movies)
+        #expect(groups["toy story"]?.map(\.id) == ["1", "2", "3"])
+        #expect(groups["dune"]?.map(\.id) == ["m1", "d1", "d2"])
+        #expect(groups["rocky"]?.map(\.id) == ["r1", "r"])
+        #expect(groups["arrival"] == nil)
+    }
+
+    @Test func remakesAloneAndNumbersAreNotASeries() {
+        let groups = VODFranchise.groups([movie("a", "Dune", 1984), movie("b", "Dune", 2021), movie("c", "1917", 2019), movie("d", "2012", 2009)])
+        #expect(groups.isEmpty)
     }
 }
