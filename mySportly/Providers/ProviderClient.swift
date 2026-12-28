@@ -11,6 +11,7 @@ struct ProviderImport: Sendable {
 }
 
 struct HTTPClient: Sendable {
+    private static let session = BoundedHTTP.makeSession(timeout: 45, resource: 300)
     static func url(_ text: String) throws -> URL {
         guard let url = URL(string: text.trimmingCharacters(in: .whitespacesAndNewlines)),
               ["https", "http"].contains(url.scheme?.lowercased() ?? ""), url.host != nil else { throw CatalogError.invalidURL }
@@ -20,22 +21,10 @@ struct HTTPClient: Sendable {
         var request = URLRequest(url: url)
         request.timeoutInterval = 45
         request.setValue("mySportly/1.0", forHTTPHeaderField: "User-Agent")
-        let (bytes, response) = try await URLSession.shared.bytes(for: request)
-        guard let response = response as? HTTPURLResponse, (200..<300).contains(response.statusCode) else { throw CatalogError.rejected }
-        if response.expectedContentLength > Int64(limit) { throw CatalogError.tooLarge }
         let reporter = TransferReporter(progress)
-        reporter.send(received: 0, expected: response.expectedContentLength, force: true)
-        var data = Data(); data.reserveCapacity(min(max(Int(response.expectedContentLength), 0), limit))
-        for try await byte in bytes {
-            data.append(byte)
-            if data.count > limit { throw CatalogError.tooLarge }
-            if data.count.isMultiple(of: 65536) {
-                try Task.checkCancellation()
-                reporter.send(received: Int64(data.count), expected: response.expectedContentLength)
-            }
+        return try await BoundedHTTP.data(for: request, session: Self.session, limit: limit) { received, expected, force in
+            reporter.send(received: received, expected: expected, force: force)
         }
-        reporter.send(received: Int64(data.count), expected: response.expectedContentLength, force: true)
-        return data
     }
 
     /// The caller owns the downloaded file and must remove it after parsing.
@@ -195,23 +184,10 @@ actor ProviderClient {
         async let streamsData = http.data(endpoint(secrets, file: "player_api.php", action: "get_live_streams")) {
             progress(ImportUpdate(step: .channels, activity: "Downloading channels…", transfer: $0))
         }
-        let categories = (try? JSONDecoder().decode([XtreamCategory].self, from: await categoriesData)) ?? []
-        let groups = Dictionary(categories.map { ($0.category_id.string, $0.category_name) }, uniquingKeysWith: { a, _ in a })
+        let categories = try? await categoriesData
         let streamData = try await streamsData
         progress(ImportUpdate(step: .channels, activity: "Reading your channels…"))
-        let streams = try JSONDecoder().decode([XtreamStream].self, from: streamData)
-        var seen = Set<String>()
-        let channels = streams.compactMap { stream -> Channel? in
-            let providerID = stream.stream_id.string
-            let id = StableID.channel(source: source.id, provider: providerID)
-            guard seen.insert(id).inserted else { return nil }
-            return Channel(id: id, sourceID: source.id, providerID: providerID, name: stream.name, group: groups[stream.category_id?.string ?? ""] ?? "",
-                           guideID: stream.epg_channel_id ?? "", logo: stream.stream_icon.flatMap(URL.init(string:)),
-                           language: LocalePreferences.languageCode(stream.language?.string ?? ""), region: LocalePreferences.regionCode(stream.country?.string ?? ""),
-                           archiveDays: stream.tv_archive?.int == 1 ? (stream.tv_archive_duration?.int ?? 0) : 0,
-                           quality: ChannelOrganizer.quality(stream.name))
-        }
-        guard !channels.isEmpty else { throw CatalogError.noChannels }
+        let channels = try XtreamLive.channels(streamData, categories: categories, sourceID: source.id)
         var result = ProviderImport(channels: channels, connectionLimit: auth.user_info?.max_connections?.int)
         do {
             let guideURL = secrets.guideAddress.isEmpty ? try endpoint(secrets, file: "xmltv.php") : try HTTPClient.url(secrets.guideAddress)
@@ -244,21 +220,23 @@ actor ProviderClient {
 
     // MARK: Movies and shows
 
-    /// Both catalogs at once. A panel without VOD returns empty lists, not an error.
+    /// A panel without VOD returns empty lists, not an error.
     func vodCatalog(_ source: TVSource, secrets: SourceSecrets) async throws -> VODCatalog {
-        func fetch(_ action: String) async throws -> Data {
+        @Sendable func fetch(_ action: String) async throws -> Data {
             try await http.data(endpoint(secrets, file: "player_api.php", action: action), limit: 192 * 1024 * 1024)
         }
+        // The two large lists may each reach 192 MB. Decode and release one
+        // before reading the other, overlapping the small category requests.
         async let movieCategories = fetch("get_vod_categories")
-        async let movies = fetch("get_vod_streams")
         async let seriesCategories = fetch("get_series_categories")
-        async let series = fetch("get_series")
         var catalog = VODCatalog(sourceID: source.id, fetched: .now)
-        let movieData = try await movies, seriesData = try await series
+        catalog.movies = XtreamVOD.movies(try await fetch("get_vod_streams"), sourceID: source.id)
+        try Task.checkCancellation()
+        catalog.series = XtreamVOD.series(try await fetch("get_series"), sourceID: source.id)
+        try Task.checkCancellation()
         catalog.movieCategories = XtreamVOD.categories((try? await movieCategories) ?? Data())
         catalog.seriesCategories = XtreamVOD.categories((try? await seriesCategories) ?? Data())
-        catalog.movies = XtreamVOD.movies(movieData, sourceID: source.id)
-        catalog.series = XtreamVOD.series(seriesData, sourceID: source.id)
+        try Task.checkCancellation()
         return catalog
     }
     func movieDetail(_ movie: Movie, secrets: SourceSecrets) async throws -> MovieDetail {
@@ -317,10 +295,4 @@ private struct FlexibleScalar: Decodable {
 private struct XtreamAccount: Decodable {
     var user_info: UserInfo?
     struct UserInfo: Decodable { var auth: FlexibleScalar?; var status: String?; var max_connections: FlexibleScalar? }
-}
-private struct XtreamCategory: Decodable { var category_id: FlexibleScalar; var category_name: String }
-private struct XtreamStream: Decodable {
-    var stream_id: FlexibleScalar; var name: String; var category_id: FlexibleScalar?
-    var epg_channel_id: String?; var stream_icon: String?; var tv_archive: FlexibleScalar?; var tv_archive_duration: FlexibleScalar?
-    var language: FlexibleScalar?; var country: FlexibleScalar?
 }
