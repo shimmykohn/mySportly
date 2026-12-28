@@ -15,7 +15,8 @@ struct GuideView: View {
     private enum GuideSheet: String, Identifiable { case filters, time; var id: String { rawValue } }
     private var date: Date { followsNow ? store.clock : chosenDate }
     private var withListingsOnly: Bool { store.personal.value("preferences.guideWithListings", default: true) }
-    private struct RequestID: Equatable { let browse: BrowseTaskID; let date: Date; let withListings: Bool }
+    private struct RequestID: Equatable { let browse: BrowseTaskID; let history: Int; let date: Date? }
+    @State private var coverage: (revision: Int, date: Date, ids: Set<String>)?
     private var request: ChannelBrowseRequest {
         var request = ChannelBrowseRequest()
         request.query = query; request.collapseVariants = true; request.excludeInactive = true
@@ -113,12 +114,24 @@ struct GuideView: View {
         }
         .onChange(of: query) { _, _ in visibleChannelCount = 100 }
         .onChange(of: filter) { _, _ in visibleChannelCount = 100 }
-        .task(id: RequestID(browse: BrowseTaskID(revision: store.queryRevision, request: request, preferences: store.personal.revision), date: date, withListings: withListingsOnly)) {
+        .task(id: RequestID(browse: BrowseTaskID(revision: store.queryRevision, request: request, preferences: store.personal.preferenceRevision),
+                            history: request.ranked ? store.personal.historyRevision : 0, date: withListingsOnly ? date : nil)) {
             do {
-                let date = date, index = store.queryIndex
-                let matching = withListingsOnly ? try await catalogWork { try index?.channelsWithListings(from: date, to: date + 6 * 3600) ?? [] } : nil
+                let request = request
+                if !request.query.isEmpty { try await Task.sleep(for: .milliseconds(160)) }
+                let date = date, index = store.queryIndex, revision = store.guideRevision
+                let matching: Set<String>?
+                if !withListingsOnly { matching = nil }
+                else if let coverage, coverage.revision == revision && coverage.date == date { matching = coverage.ids }
+                else {
+                    let ids = try await catalogWork { try index?.channelsWithListings(from: date, to: date + 6 * 3600) ?? [] }
+                    try Task.checkCancellation()
+                    coverage = (revision, date, ids)
+                    matching = ids
+                }
                 try Task.checkCancellation()
-                await browser.update(directory: store.directory, request: request, preferences: store.recommendationPreferences, matchingIDs: matching)
+                await browser.update(directory: store.directory, request: request, preferences: store.recommendationPreferences,
+                                     matchingIDs: matching, debounce: false)
             } catch { }
         }
     }
@@ -296,7 +309,12 @@ struct ProgramDetailView: View {
     var body: some View {
         List {
             Section {
-                if let image = program.image { AsyncImage(url: image) { image in image.resizable().scaledToFit() } placeholder: { ProgressView() }.frame(maxHeight: 220).accessibilityHidden(true) }
+                if let image = program.image {
+                    ArtworkImage(url: image, pixels: 800) { phase in
+                        if let image = phase.image { image.resizable().scaledToFit() }
+                        else { Image(systemName: "tv").foregroundStyle(.secondary) }
+                    }.frame(maxHeight: 220).accessibilityHidden(true)
+                }
                 Text(program.title).font(.title3.bold())
                 Text(store.name(channel)).foregroundStyle(.secondary)
                 Text(program.start.formatted(date: .complete, time: .shortened))

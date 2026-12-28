@@ -6,11 +6,26 @@ struct SecondStreamPicker: View {
     @Environment(AppStore.self) private var store
     @Environment(\.dismiss) private var dismiss
     @State private var query = ""
+    @State private var results: [Channel] = []
+    @State private var completed: Search?
+
+    private struct Search: Equatable {
+        let text: String
+        let playing: Set<String>
+        let revision: Int
+        let namesRevision: Int
+    }
+
+    private var request: Search {
+        Search(text: query.trimmingCharacters(in: .whitespacesAndNewlines), playing: playing,
+               revision: store.queryRevision, namesRevision: store.displayNameRevision)
+    }
 
     var body: some View {
-        NavigationStack {
+        let search = request
+        return NavigationStack {
             List {
-                if query.isEmpty {
+                if search.text.isEmpty {
                     let games = store.secondGameChoices
                     if !games.isEmpty {
                         Section("Live Games") {
@@ -30,10 +45,24 @@ struct SecondStreamPicker: View {
                     channels("Favorites", store.favorites)
                     channels("Recent", store.recent)
                 } else {
-                    let matches = matches
-                    if matches.isEmpty { ContentUnavailableView.search(text: query) }
-                    else { channels("Channels", matches) }
+                    if completed != search { ProgressView("Searching channels…") }
+                    else if results.isEmpty { ContentUnavailableView.search(text: query) }
+                    else { channels("Channels", results) }
                 }
+            }
+            .task(id: search) {
+                guard !search.text.isEmpty else { results = []; completed = nil; return }
+                do {
+                    try await Task.sleep(for: .milliseconds(140))
+                    let directory = store.directory, names = store.aiResults.names
+                    let matches = try await catalogWork {
+                        try directory?.matchingChannels(search.text, excluding: search.playing, names: names) ?? []
+                    }
+                    try Task.checkCancellation()
+                    guard search == request else { return }
+                    results = matches
+                    completed = search
+                } catch { /* The next request superseded this one. */ }
             }
             .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Channels")
             .safeAreaInset(edge: .bottom) {
@@ -54,12 +83,6 @@ struct SecondStreamPicker: View {
     }
 
     private var playing: Set<String> { Set([store.playback.channel?.id, store.secondPlayback.channel?.id].compactMap { $0 }) }
-
-    private var matches: [Channel] {
-        let text = query.trimmingCharacters(in: .whitespaces)
-        let playing = playing
-        return Array(store.channels.lazy.filter { !playing.contains($0.id) && !store.flag($0, "hidden") && store.name($0).localizedStandardContains(text) }.prefix(50))
-    }
 
     @ViewBuilder private func channels(_ title: String, _ list: [Channel]) -> some View {
         let playing = playing

@@ -11,7 +11,6 @@ struct SearchScreen: View {
     @State private var destination: BrowseDestination?
     @State private var movies: [Movie] = []
     @State private var shows: [Series] = []
-    @State private var vodTask: Task<Void, Never>?
 
     private var text: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
 
@@ -38,6 +37,8 @@ struct SearchScreen: View {
                         .listRowBackground(Color.clear)
                         .listRowSeparator(.hidden)
                 }
+            } else if groups.isEmpty && movies.isEmpty && shows.isEmpty && searched != text {
+                ProgressView("Searching…")
             } else if groups.isEmpty && searched == text && movies.isEmpty && shows.isEmpty {
                 ContentUnavailableView.search(text: text).accessibilityIdentifier("search-empty")
             } else {
@@ -101,9 +102,17 @@ struct SearchScreen: View {
         .onSubmit(of: .search) { store.addRecentSearch(text); search(askAI: true) }
         .onChange(of: store.queryRevision) { _, _ in if !text.isEmpty { search() } }
         .onChange(of: store.sportsLinkRevision) { _, _ in if !text.isEmpty { search() } }
-        .onAppear { receiveRoute() }
+        .onChange(of: store.personal.sourceRevision) { _, _ in if !text.isEmpty { search() } }
+        .onChange(of: store.vod.revision) { _, _ in
+            if !text.isEmpty && searched == text { search() }
+        }
+        .onChange(of: store.audience) { _, _ in if !text.isEmpty { search() } }
+        .onAppear {
+            receiveRoute()
+            if !text.isEmpty { search() }
+        }
         .onChange(of: store.searchRequest) { _, _ in receiveRoute() }
-        .onDisappear { searchTask?.cancel(); vodTask?.cancel() }
+        .onDisappear { searchTask?.cancel() }
     }
 
     private func receiveRoute() {
@@ -118,62 +127,78 @@ struct SearchScreen: View {
         searchTask?.cancel()
         let request = text
         limit = 50
-        searchVOD(request)
-        guard !request.isEmpty else { groups = SearchGroups(); searched = ""; return }
+        if request != searched || request.isEmpty {
+            groups = SearchGroups(); movies = []; shows = []; searched = ""
+        }
+        guard !request.isEmpty else { return }
         let ignored: Set<String> = ["find", "watch", "show", "me", "the", "a", "now", "tonight", "please", "on", "channel", "channels"]
         let keywords = request.lowercased().split(separator: " ").map(String.init).filter { !ignored.contains($0) }
         let tonight = request.localizedCaseInsensitiveContains("tonight")
         let start = tonight ? max(store.clock, Calendar.current.date(bySettingHour: 18, minute: 0, second: 0, of: store.clock) ?? store.clock) : store.clock
         let end = tonight ? (Calendar.current.date(bySettingHour: 23, minute: 59, second: 0, of: store.clock) ?? start + 21_600) : start + 1
         let choices = store.sportsData.index.choices, followed = Set(store.followedTeams.map(\.id)), date = store.clock
-        guard let index = store.queryIndex else {
-            groups = SearchGrouping.group(query: request, matches: store.snapshotMatches(keywords.isEmpty ? [request] : keywords), choices: choices, followedIDs: followed, at: date)
-            searched = request
-            return
-        }
-        let input = CatalogSearchRequest(keywords: keywords.isEmpty ? [request] : keywords, start: start, end: end, audience: store.audience)
-        let audience = store.audience
+        let index = store.queryIndex, audience = store.audience
+        let input = CatalogSearchRequest(keywords: keywords.isEmpty ? [request] : keywords, start: start, end: end, audience: audience)
         searchTask = Task {
             do {
-                try await Task.sleep(for: .milliseconds(120))
-                let matches = try await catalogWork { try index.search(input) }
+                if !askAI { try await Task.sleep(for: .milliseconds(150)) }
                 try Task.checkCancellation()
-                var found = SearchGrouping.group(query: request, matches: matches, choices: choices, followedIDs: followed, at: date)
-                // Only when local matching found nothing: ask OpenAI what the
-                // words mean, then search locally with that. Same place, no button.
-                if askAI, found.isEmpty, movies.isEmpty, shows.isEmpty, request.split(separator: " ").count >= 2, store.openAI.configured {
+                let snapshot = index == nil ? store.snapshotMatches(keywords.isEmpty ? [request] : keywords) : []
+                async let titles = searchVOD(request)
+                let found = try await catalogWork {
+                    let matches = try index?.search(input) ?? snapshot
+                    try Task.checkCancellation()
+                    return SearchGrouping.group(query: request, matches: matches, choices: choices, followedIDs: followed, at: date)
+                }
+                try Task.checkCancellation()
+                guard request == text else { return }
+                groups = found
+                // Keep channel results usable while the saved movie catalog opens.
+                let local = try await titles
+                try Task.checkCancellation()
+                guard request == text else { return }
+                (movies, shows) = local
+                if askAI, let index, found.isEmpty, local.0.isEmpty, local.1.isEmpty,
+                   request.split(separator: " ").count >= 2, store.openAI.configured, !store.demo {
                     searched = ""
-                    let teams = choices.filter { $0.kind == .team }.map(\.name), leagues = choices.filter { $0.kind == .league }.map(\.name)
-                    if let intent = await store.openAI.interpret(request, teams: teams, leagues: leagues, languages: store.languages) {
+                    let options = try await catalogWork {
+                        (choices.filter { $0.kind == .team }.map(\.name), choices.filter { $0.kind == .league }.map(\.name))
+                    }
+                    try Task.checkCancellation()
+                    if let intent = await store.openAI.interpret(request, teams: options.0, leagues: options.1, languages: store.languages) {
                         try Task.checkCancellation()
                         let window = Self.window(intent.time, now: date)
                         let interpreted = CatalogSearchRequest(keywords: intent.keywords.flatMap { $0.lowercased().split(separator: " ").map(String.init) },
                                                                start: window.start, end: window.end, language: intent.language ?? "", audience: audience)
-                        let aiMatches = try await catalogWork { try index.search(interpreted) }
+                        let assisted = try await catalogWork {
+                            let matches = try index.search(interpreted)
+                            return SearchGrouping.group(query: intent.keywords.first ?? request, matches: matches, choices: choices, followedIDs: followed, at: date)
+                        }
                         try Task.checkCancellation()
-                        found = SearchGrouping.group(query: intent.keywords.first ?? request, matches: aiMatches, choices: choices, followedIDs: followed, at: date)
+                        guard request == text else { return }
+                        groups = assisted
                     }
                 }
-                groups = found
-                searched = request
-            } catch {}
+                if !Task.isCancelled && request == text { searched = request }
+            } catch {
+                if !Task.isCancelled && request == text { searched = request }
+            }
         }
     }
 }
 
 extension SearchScreen {
-    /// Movies and shows by title; loads the saved catalog on the first search.
-    private func searchVOD(_ request: String) {
-        vodTask?.cancel()
-        guard request.count >= 2 else { movies = []; shows = []; return }
-        vodTask = Task {
-            try? await Task.sleep(for: .milliseconds(150))
-            guard !Task.isCancelled else { return }
-            await store.loadVOD()
-            let allMovies = store.vod.movies, allShows = store.vod.series
-            let found = await Task.detached { (VODShelf.search(request, in: allMovies, limit: 20), VODShelf.search(request, in: allShows, limit: 20)) }.value
-            guard !Task.isCancelled else { return }
-            (movies, shows) = found
+    /// Resolve the same query across channels and titles before sending a
+    /// fallback search. Once loaded, keystrokes need only the local snapshot.
+    private func searchVOD(_ request: String) async throws -> ([Movie], [Series]) {
+        guard request.count >= 2 else { return ([], []) }
+        if store.vod.needsLoad(sources: store.sources, demo: store.demo) { await store.loadVOD() }
+        try Task.checkCancellation()
+        let allMovies = store.vod.movies, allShows = store.vod.series
+        return try await catalogWork {
+            let movies = VODShelf.search(request, in: allMovies, limit: 20)
+            try Task.checkCancellation()
+            return (movies, VODShelf.search(request, in: allShows, limit: 20))
         }
     }
 
