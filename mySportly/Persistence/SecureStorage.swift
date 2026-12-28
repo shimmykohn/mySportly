@@ -74,6 +74,12 @@ actor CatalogCache {
         let sealed = try AES.GCM.SealedBox(combined: Data(contentsOf: file))
         return try CatalogCodec.decode(CatalogSnapshot.self, from: AES.GCM.open(sealed, using: key()))
     }
+    /// Prune in the same actor that decodes the guide, before publishing its arrays to the UI.
+    func loadCurrent() throws -> CatalogSnapshot {
+        var snapshot = try load()
+        snapshot.pruneGuide(now: .now)
+        return snapshot
+    }
     func save(_ snapshot: CatalogSnapshot) throws {
         try prepare()
         let sealed = try AES.GCM.seal(CatalogCodec.encode(snapshot), using: key())
