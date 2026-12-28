@@ -108,3 +108,14 @@ import Testing
         #expect(run.isComplete)
     }
 }
+
+extension GroupOrganizationTests {
+    @Test func groupKeysRemainCompatibleWithSavedPlacements() {
+        let labels = ["UK|  BACKUP  //  HD  ", "SuNday_12-4K", "MiXeD|HAWKS 2️⃣", "ESPAÑA – Fútbol", "Équipe 1", "״ספורט״", "雲南体育", "\t \n ", "FOX ++ Sports.123", String(decoding: Array(UInt8(0)...UInt8(127)), as: UTF8.self)]
+        for text in labels {
+            let original = text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: Locale(identifier: "en_US_POSIX"))
+                .components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }.joined(separator: " ")
+            #expect(GroupNames.normalized(text) == original)
+        }
+    }
+}

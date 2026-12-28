@@ -47,6 +47,8 @@ public struct ChannelMetadataResolver {
     private static let regionNames = ["UNITED STATES": "US", "USA": "US", "UNITED KINGDOM": "GB", "CANADA": "CA", "AUSTRALIA": "AU", "NEW ZEALAND": "NZ", "IRELAND": "IE", "FRANCE": "FR", "GERMANY": "DE", "SPAIN": "ES", "ITALY": "IT", "PORTUGAL": "PT", "MEXICO": "MX", "BRAZIL": "BR", "ISRAEL": "IL", "INDIA": "IN", "PAKISTAN": "PK", "RUSSIA": "RU", "POLAND": "PL", "TURKEY": "TR", "NETHERLANDS": "NL", "BELGIUM": "BE", "SWEDEN": "SE", "NORWAY": "NO", "DENMARK": "DK", "FINLAND": "FI", "GREECE": "GR", "ROMANIA": "RO", "JAPAN": "JP", "CHINA": "CN", "SOUTH KOREA": "KR", "SOUTH AFRICA": "ZA"]
     private static let languageNames = ["ENGLISH": "en", "SPANISH": "es", "ESPAÑOL": "es", "FRENCH": "fr", "FRANÇAIS": "fr", "HEBREW": "he", "ARABIC": "ar", "PORTUGUESE": "pt", "GERMAN": "de", "ITALIAN": "it", "HINDI": "hi", "RUSSIAN": "ru", "CHINESE": "zh", "JAPANESE": "ja", "KOREAN": "ko", "POLISH": "pl", "TURKISH": "tr", "DUTCH": "nl"]
     private static let regionPhrases = regionNames.filter { $0.key.contains(" ") }.map { (" " + $0.key + " ", $0.value) }
+    private static let regionStarts = Set(regionNames.keys.filter { $0.contains(" ") }.map { String($0.prefix { $0 != " " }) })
+    private static let flags = ["🇺🇸": "US", "🇬🇧": "GB", "🇨🇦": "CA", "🇦🇺": "AU", "🇫🇷": "FR", "🇪🇸": "ES", "🇩🇪": "DE", "🇮🇱": "IL"]
     private static let rules: [(ChannelCategory, Set<String>)] = [
         (.sports, ["SPORT", "SPORTS", "ESPN", "NBA", "NFL", "NHL", "MLB", "SOCCER", "FOOTBALL", "BASKETBALL", "TENNIS", "CRICKET", "GOLF"]),
         (.news, ["NEWS", "CNN", "MSNBC", "NEWSMAX"]), (.kids, ["KIDS", "CHILDREN", "CARTOON", "NICKELODEON"]),
@@ -83,10 +85,12 @@ public struct ChannelMetadataResolver {
         let upper = text.uppercased()
         let tokens = upper.components(separatedBy: wordSeparators).filter { !$0.isEmpty }
         let words = Set(tokens)
-        let padded = " " + tokens.joined(separator: " ") + " "
         var regions = Set(tokens.compactMap { regionNames[$0] })
         var languages = Set(tokens.compactMap { languageNames[$0] })
-        for (phrase, region) in regionPhrases where padded.contains(phrase) { regions.insert(region) }
+        if !words.isDisjoint(with: regionStarts) {
+            let padded = " " + tokens.joined(separator: " ") + " "
+            for (phrase, region) in regionPhrases where padded.contains(phrase) { regions.insert(region) }
+        }
         // Short country codes only count at the start or as delimiter-separated
         // tags. "This Is Us", "CANAL", "RUSSIAN", etc. must not become US/CA.
         let chunks = upper.components(separatedBy: tagSeparators)
@@ -105,11 +109,14 @@ public struct ChannelMetadataResolver {
         // EN is an unambiguous language tag. Other abbreviations need a LANG
         // label: [ES] can mean Spain and must not silently imply Spanish audio.
         if upper.contains("[EN]") || upper.contains("(EN)") { languages.insert("en") }
-        for code in ["EN", "ES", "FR", "HE", "AR", "PT", "DE", "IT", "HI", "RU", "ZH", "JA", "KO", "PL", "TR", "NL"] {
-            if upper.contains("[LANG=\(code)]") || upper.contains("(LANG=\(code))") { languages.insert(code.lowercased()) }
+        if upper.contains("LANG=") {
+            for code in ["EN", "ES", "FR", "HE", "AR", "PT", "DE", "IT", "HI", "RU", "ZH", "JA", "KO", "PL", "TR", "NL"] {
+                if upper.contains("[LANG=\(code)]") || upper.contains("(LANG=\(code))") { languages.insert(code.lowercased()) }
+            }
         }
-        let flags: [String: String] = ["🇺🇸": "US", "🇬🇧": "GB", "🇨🇦": "CA", "🇦🇺": "AU", "🇫🇷": "FR", "🇪🇸": "ES", "🇩🇪": "DE", "🇮🇱": "IL"]
-        for (flag, region) in flags where upper.contains(flag) { regions.insert(region) }
+        if upper.unicodeScalars.contains(where: { (0x1F1E6...0x1F1FF).contains($0.value) }) {
+            for (flag, region) in flags where upper.contains(flag) { regions.insert(region) }
+        }
         let sports = ChannelSport.matches(in: words)
         var categories = Set(rules.filter { !$0.1.isDisjoint(with: words) }.map(\.0))
         if !sports.isEmpty { categories.insert(.sports) }

@@ -2,6 +2,15 @@ import Testing
 @testable import SportlyCore
 
 struct NameCleaningTests {
+    @Test func qualityUsesStrongestStandaloneProviderLabel() {
+        #expect(ChannelOrganizer.quality("Sports HD | 4k") == "4K")
+        #expect(ChannelOrganizer.quality("SD | FHD") == "FHD")
+        #expect(ChannelOrganizer.quality("US | Channel 1080p") == "FHD")
+        #expect(ChannelOrganizer.quality("Channel 720P") == "HD")
+        #expect(ChannelOrganizer.quality("Channel 2160p") == "4K")
+        #expect(ChannelOrganizer.quality("SHDTV (local)") == "Auto")
+    }
+
     @Test func stripsRegionPrefixesQualityAndRawMarkers() {
         #expect(NameCleaning.local("US| ESPN 2 FHD ᴿᴬᵂ") == "ESPN 2")
         #expect(NameCleaning.local("|UK| Sky Sports Main Event HD") == "Sky Sports Main Event")

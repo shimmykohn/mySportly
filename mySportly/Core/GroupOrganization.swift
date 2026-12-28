@@ -86,13 +86,29 @@ public struct GroupTaxonomy: Sendable {
 }
 
 public enum GroupNames {
+    private static let sensitive = try! NSRegularExpression(pattern: #"(?i)(?:https?://|www\.)\S+|\b(?:apikey_|sk-)[A-Za-z0-9_-]+"#)
+    private static let posix = Locale(identifier: "en_US_POSIX")
     public static func normalized(_ text: String) -> String {
-        text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: Locale(identifier: "en_US_POSIX"))
+        // Most provider labels are ASCII. Avoid a Foundation fold and an
+        // array of substrings for each word, preserving the Unicode path.
+        if text.utf8.allSatisfy({ $0 < 128 }) {
+            var bytes: [UInt8] = []
+            bytes.reserveCapacity(text.utf8.count)
+            var separator = false
+            for byte in text.utf8 {
+                if (65...90).contains(byte) || (97...122).contains(byte) || (48...57).contains(byte) {
+                    if separator { bytes.append(32); separator = false }
+                    bytes.append((65...90).contains(byte) ? byte + 32 : byte)
+                } else { separator = !bytes.isEmpty }
+            }
+            return String(decoding: bytes, as: UTF8.self)
+        }
+        return text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: posix)
             .components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }.joined(separator: " ")
     }
     public static func clean(_ text: String) -> String {
-        String(text.replacingOccurrences(of: #"(?i)(?:https?://|www\.)\S+|\b(?:apikey_|sk-)[A-Za-z0-9_-]+"#,
-            with: "", options: .regularExpression).unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }.prefix(180))
+        let stripped = sensitive.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: "")
+        return String(stripped.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }.prefix(180))
     }
     public static func validLabel(_ text: String) -> Bool {
         let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -103,7 +119,10 @@ public enum GroupNames {
     static let formatting: Set<String> = ["hd", "fhd", "uhd", "sd", "4k", "8k", "hevc", "h264", "h265"]
     static let coverageFormatting: Set<String> = ["ppv", "live", "replay", "backup", "alt", "exclusive", "raw"]
     static func base(_ name: String) -> String {
-        normalized(clean(name)).split(separator: " ").map(String.init).filter { !formatting.contains($0) }.joined(separator: " ")
+        baseOfCleanName(clean(name))
+    }
+    fileprivate static func baseOfCleanName(_ name: String) -> String {
+        normalized(name).split(separator: " ").map(String.init).filter { !formatting.contains($0) }.joined(separator: " ")
     }
     private static let slotPatterns = [
         #"^(?:[A-Z]{2}\s+)?\(?([\p{L}][\p{L}& +\-]{1,23}?)\s+\d{1,4}\s*\)?\s*[:|]"#,
@@ -114,7 +133,9 @@ public enum GroupNames {
     /// remains evidence for game matching. No league-name allowlist is used.
     static func slotFamily(_ title: String, sports: Bool) -> String? {
         guard sports else { return nil }
-        let clean = clean(title)
+        return slotFamilyOfCleanName(clean(title))
+    }
+    fileprivate static func slotFamilyOfCleanName(_ clean: String) -> String? {
         for pattern in slotPatterns {
             guard let match = pattern.firstMatch(in: clean, range: NSRange(clean.startIndex..., in: clean)),
                   let range = Range(match.range(at: 1), in: clean) else { continue }
@@ -134,28 +155,36 @@ public struct CatalogGroupIndex: Sendable {
     public let taxonomy: GroupTaxonomy
     public init(channels: [Channel], metadata: [String: ChannelMetadata], placements: [String: GroupPlacement] = [:]) throws {
         struct Candidate {
-            let channel: Channel; let details: ChannelMetadata; let base: String; let numbered: String?; let prefix: String?; let slot: String?
+            let channel: Channel; let details: ChannelMetadata; let clean: String; let base: String; let numbered: String?; let prefix: String?; let slot: String?
             var edition: String { details.region + "|" + details.language }
         }
         var candidates: [Candidate] = [], numberedCounts: [String: Set<String>] = [:], prefixCounts: [String: Set<String>] = [:]
+        candidates.reserveCapacity(channels.count)
+        var prefixCache: [String: String] = [:]
         for (offset, channel) in channels.enumerated() {
             if offset.isMultiple(of: 256) { try Task.checkCancellation() }
             guard let details = metadata[channel.id] else { continue }
-            let base = GroupNames.base(channel.name), words = base.split(separator: " ").map(String.init)
+            let clean = GroupNames.clean(channel.name)
+            let base = GroupNames.baseOfCleanName(clean), words = base.split(separator: " ").map(String.init)
             let numbered = words.count > 1 && words.last!.allSatisfy(\.isNumber) && words.last!.count <= 3 ? words.dropLast().joined(separator: " ") : nil
             // Only an explicit provider prefix ("NFL | ...") is a family.
             // Ordinary first words such as "New York" never merge unrelated names.
-            let segment = channel.name.components(separatedBy: CharacterSet(charactersIn: "|:")).first ?? ""
-            let prefixValue = GroupNames.base(segment)
-            let prefix = channel.name.contains("|") && (2...24).contains(prefixValue.count) && !GroupNames.regions.contains(prefixValue) ? prefixValue : nil
-            let candidate = Candidate(channel: channel, details: details, base: base, numbered: numbered, prefix: prefix,
-                slot: GroupNames.slotFamily(channel.name, sports: details.category == "Sports"))
+            var prefix: String?
+            if channel.name.contains("|") {
+                let segment = String(channel.name.prefix { $0 != "|" && $0 != ":" })
+                let value = prefixCache[segment] ?? GroupNames.base(segment)
+                if prefixCache.count < 512 { prefixCache[segment] = value }
+                if (2...24).contains(value.count), !GroupNames.regions.contains(value) { prefix = value }
+            }
+            let candidate = Candidate(channel: channel, details: details, clean: clean, base: base, numbered: numbered, prefix: prefix,
+                slot: details.category == "Sports" ? GroupNames.slotFamilyOfCleanName(clean) : nil)
             candidates.append(candidate)
             if let numbered { numberedCounts[candidate.edition + "|" + numbered, default: []].insert(base) }
             if let prefix { prefixCounts[candidate.edition + "|" + prefix, default: []].insert(base) }
         }
         var buckets: [String: [Candidate]] = [:]
-        for candidate in candidates {
+        for (offset, candidate) in candidates.enumerated() {
+            if offset.isMultiple(of: 256) { try Task.checkCancellation() }
             let base: String
             if let slot = candidate.slot { base = slot }
             else if let numbered = candidate.numbered, (numberedCounts[candidate.edition + "|" + numbered, default: []].count >= 2 || placements["names.v1." + StableID.hash(candidate.edition + "|" + numbered)]?.family == true) { base = numbered }
@@ -167,13 +196,19 @@ public struct CatalogGroupIndex: Sendable {
         }
         var groups: [CatalogNameGroup] = [], channelGroup: [String: String] = [:], paths: [String: [String]] = [:]
         var taxonomy = GroupTaxonomy(paths: GroupTaxonomy.seedPaths)
+        groups.reserveCapacity(buckets.count)
+        channelGroup.reserveCapacity(channels.count)
+        paths.reserveCapacity(buckets.count)
+        var cleanProviders: [String: String] = [:], normalizedProviders: [String: String] = [:]
+        var knownPaths: [[String]: [String]] = [:]
         for (identity, members) in buckets {
             try Task.checkCancellation()
             let first = members[0], id = "names.v1." + StableID.hash(identity)
             let base = identity.components(separatedBy: "|").last ?? first.base
-            let originalWords = GroupNames.clean(first.channel.name).components(separatedBy: CharacterSet.alphanumerics.inverted)
+            let originalWords = first.clean.components(separatedBy: CharacterSet.alphanumerics.inverted)
+                .filter { !$0.isEmpty }.map { (normalized: GroupNames.normalized($0), original: $0) }
             let name = base.split(separator: " ").map { word -> String in
-                if let original = originalWords.first(where: { GroupNames.normalized($0) == word }), original == original.uppercased() { return original }
+                if let original = originalWords.first(where: { $0.normalized == word })?.original, original == original.uppercased() { return original }
                 return word.capitalized
             }.joined(separator: " ")
             let categories = Set(members.map { $0.details.category })
@@ -183,29 +218,52 @@ public struct CatalogGroupIndex: Sendable {
                 local = [category]
                 if category == "Sports", sports.count == 1, let sport = sports.first { local.append(sport.title) }
             }
-            let labelWords = name.split(separator: " ").map(String.init).filter {
-                let normalized = GroupNames.normalized($0)
-                return !GroupNames.regions.contains(normalized) && !GroupNames.coverageFormatting.contains(normalized)
+            if local.count == 2, members.count > 1 {
+                let labelWords = name.split(separator: " ").filter {
+                    let normalized = GroupNames.normalized(String($0))
+                    return !GroupNames.regions.contains(normalized) && !GroupNames.coverageFormatting.contains(normalized)
+                }
+                let label = labelWords.joined(separator: " ")
+                if labelWords.count <= 2, label.count <= 24, !label.contains(where: \.isNumber),
+                   !local.contains(where: { GroupNames.normalized($0) == GroupNames.normalized(label) }), GroupNames.validLabel(label) {
+                    local.append(label)
+                }
             }
-            let label = labelWords.joined(separator: " ")
-            if local.count == 2, members.count > 1, labelWords.count <= 2,
-               label.count <= 24, !label.contains(where: \.isNumber),
-               !local.contains(where: { GroupNames.normalized($0) == GroupNames.normalized(label) }), GroupNames.validLabel(label) {
-                local.append(label)
-            }
-            let providers = Array(Set(members.map { GroupNames.clean($0.channel.group) })).sorted()
-            let fingerprint = StableID.hash(identity + "|" + providers.map(GroupNames.normalized).joined(separator: "|"))
+            let providers = Array(Set(members.map { member -> String in
+                let raw = member.channel.group
+                if let cached = cleanProviders[raw] { return cached }
+                let clean = GroupNames.clean(raw)
+                cleanProviders[raw] = clean
+                return clean
+            })).sorted()
+            let providerKey = providers.map { provider -> String in
+                if let cached = normalizedProviders[provider] { return cached }
+                let normalized = GroupNames.normalized(provider)
+                normalizedProviders[provider] = normalized
+                return normalized
+            }.joined(separator: "|")
+            let fingerprint = StableID.hash(identity + "|" + providerKey)
             let group = CatalogNameGroup(id: id, name: name, fingerprint: fingerprint,
-                channelIDs: members.map { $0.channel.id }.sorted(), titles: Array(Set(members.map { GroupNames.clean($0.channel.name) })).sorted(),
+                channelIDs: members.map { $0.channel.id }.sorted(), titles: Array(Set(members.map(\.clean))).sorted(),
                 providerGroups: providers, language: first.details.language, region: first.details.region, localPath: local,
                 family: members.contains { $0.slot == base || $0.numbered == base || $0.prefix == base })
             groups.append(group)
             let placement = placements[id]
-            let path = taxonomy.canonical(placement?.applies(to: group) == true ? placement!.path : local)
-            taxonomy.add(path); paths[id] = path
+            let proposed = placement?.applies(to: group) == true ? placement!.path : local
+            if let path = knownPaths[proposed] { paths[id] = path }
+            else {
+                let path = taxonomy.canonical(proposed)
+                taxonomy.add(path)
+                knownPaths[proposed] = path
+                paths[id] = path
+            }
             for member in members { channelGroup[member.channel.id] = id }
         }
-        self.groups = groups.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        groups.sort {
+            let order = $0.name.localizedStandardCompare($1.name)
+            return order == .orderedSame ? $0.id < $1.id : order == .orderedAscending
+        }
+        self.groups = groups
         byID = Dictionary(uniqueKeysWithValues: self.groups.map { ($0.id, $0) })
         self.channelGroup = channelGroup; self.placements = placements; self.paths = paths; self.taxonomy = taxonomy
     }

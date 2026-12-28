@@ -40,9 +40,23 @@ public enum FeedMerging {
     /// Pairs worth asking about: same source, region and base name, not
     /// already together in a strict group.
     public static func candidates(_ channels: [Channel], strict: [[String]]) -> [MergeCandidate] {
+        candidatePlan(channels, strict: strict).pairs
+    }
+
+    /// The catalog pass groups rows by the same provider key. Share the
+    /// normalized labels for this pass only, including non-duplicate rows.
+    public static func candidatePlan(_ channels: [Channel], strict: [[String]]) -> (pairs: [MergeCandidate], clusters: [String: String]) {
         var component: [String: Int] = [:]
         for (index, group) in strict.enumerated() { for id in group { component[id] = index } }
-        let loose = Dictionary(grouping: channels.filter { !ListingAvailability.isInactiveChannel($0.name) }, by: looseKey)
+        var loose: [String: [Channel]] = [:], clusters: [String: String] = [:]
+        clusters.reserveCapacity(channels.count)
+        for (offset, channel) in channels.enumerated() {
+            if offset.isMultiple(of: 128), Task.isCancelled { return ([], [:]) }
+            guard !ListingAvailability.isInactiveChannel(channel.name) else { continue }
+            let cluster = looseKey(channel)
+            loose[cluster, default: []].append(channel)
+            clusters[channel.id] = cluster
+        }
         var result: [MergeCandidate] = []
         for (key, members) in loose where members.count > 1 && members.count <= maxGroup && !key.hasSuffix("|") {
             // One representative per strict component; singletons are their own.
@@ -54,7 +68,7 @@ public enum FeedMerging {
             guard let anchor = representatives.first else { continue }
             for other in representatives.dropFirst() { result.append(MergeCandidate(anchor: anchor, other: other)) }
         }
-        return result.sorted { $0.key < $1.key }
+        return (result.sorted { $0.key < $1.key }, clusters)
     }
 
     /// Strict groups joined by every confirmed pair whose channels still exist.

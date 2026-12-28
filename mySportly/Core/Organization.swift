@@ -22,8 +22,25 @@ public struct ChannelSuggestion: Codable, Identifiable, Sendable {
 }
 
 public enum ChannelOrganizer {
+    private static let qualityLabels = ["4K", "UHD", "FHD", "HD", "SD"]
+    private static let qualityPattern = try! NSRegularExpression(pattern: #"(?i)\b(4K|UHD|FHD|HD|SD|2160p|1080[pi]|720p)\b"#)
+
     public static func quality(_ name: String) -> String {
-        ["4K", "UHD", "FHD", "HD", "SD"].first { name.range(of: "\\b\($0)\\b", options: [.regularExpression, .caseInsensitive]) != nil } ?? "Auto"
+        // One compiled pattern per process instead of up to five scans per channel.
+        var best = qualityLabels.count
+        let value = name as NSString
+        for match in qualityPattern.matches(in: name, range: NSRange(location: 0, length: value.length)) {
+            let label = value.substring(with: match.range).uppercased()
+            let rank = switch label {
+            case "2160P": 0
+            case "1080P", "1080I": 2
+            case "720P": 3
+            default: qualityLabels.firstIndex(of: label) ?? qualityLabels.count
+            }
+            best = min(best, rank)
+            if best == 0 { break }
+        }
+        return best == qualityLabels.count ? "Auto" : qualityLabels[best]
     }
     public static func fingerprint(_ channel: Channel) -> String {
         StableID.hash([channel.name, channel.group, channel.guideID, channel.language, channel.region].joined(separator: "|"))
