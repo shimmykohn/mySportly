@@ -23,6 +23,13 @@ import SportlyCore
 @MainActor @Observable final class PersonalStore {
     private(set) var revision = 0
     private(set) var catalogRevision = 0
+    private(set) var favoriteRevision = 0
+    private(set) var sourceRevision = 0
+    private(set) var historyRevision = 0
+    private(set) var sportsRevision = 0
+    private(set) var watchRevision = 0
+    private(set) var preferenceRevision = 0
+    @ObservationIgnored private var latestWrite = Date.distantPast
     private(set) var storageError: String?
     private(set) var cloudStatus = "Checking iCloud…"
     private(set) var cloudConfigured = false
@@ -35,7 +42,7 @@ import SportlyCore
     private let launchedWithCloud: Bool
     private let defaults: UserDefaults
     private var container: ModelContainer?
-    private var values: [String: Data] = [:]
+    @ObservationIgnored private var values: [String: Data] = [:]
     private(set) var ledger: [String: LedgerValue] = [:]
     static let cloudIdentifier = "iCloud.app.iska.mysportly"
 
@@ -61,29 +68,67 @@ import SportlyCore
         if !cloudEnabled { cloudStatus = cloudRequested ? "Local storage. iCloud is unavailable in this session." : "Personal choices are stored on this device." }
     }
 
+    private struct Snapshot: Sendable {
+        var ledger: [String: LedgerValue]
+        var values: [String: Data]
+        var changed: Set<String>
+        var latest: Date
+    }
+
+    /// Each context stays on the executor that created it. Only values cross
+    /// back to the UI, never SwiftData objects or an in-flight context.
+    private nonisolated static func read(_ container: ModelContainer, previous: [String: LedgerValue]) throws -> Snapshot? {
+        let context = ModelContext(container)
+        let records = try context.fetch(FetchDescriptor<PersonalEntry>())
+        let resolved = PersonalLedger.resolve(records.lazy.map { entry in
+            LedgerRecord(key: entry.key, value: LedgerValue(payload: entry.deleted ? nil : entry.payload,
+                                                           mutationID: entry.mutationID, modifiedAt: entry.modifiedAt))
+        })
+        guard resolved != previous else { return nil }
+        let changed = Set(previous.keys).union(resolved.keys).filter { previous[$0] != resolved[$0] }
+        return Snapshot(ledger: resolved, values: resolved.compactMapValues(\.payload), changed: changed,
+                        latest: resolved.values.lazy.map(\.modifiedAt).max() ?? .distantPast)
+    }
+
+    private func accept(_ snapshot: Snapshot?) -> Bool {
+        guard let snapshot else { return false }
+        latestWrite = max(latestWrite, snapshot.latest)
+        ledger = snapshot.ledger
+        values = snapshot.values
+        recordChanges(snapshot.changed)
+        return true
+    }
+
     @discardableResult func reload() -> Bool {
         guard let container else { return false }
-        do {
-            let records = try ModelContext(container).fetch(FetchDescriptor<PersonalEntry>())
-            let resolved = PersonalLedger.resolve(records.map { LedgerRecord(key: $0.key, value: LedgerValue(payload: $0.deleted ? nil : $0.payload, mutationID: $0.mutationID, modifiedAt: $0.modifiedAt)) })
-            guard resolved != ledger else { return false }
-            let changedKeys = Set(ledger.keys).union(resolved.keys).filter { ledger[$0] != resolved[$0] }
-            if changedKeys.contains(where: Self.affectsCatalog) { catalogRevision += 1 }
-            ledger = resolved
-            values = ledger.compactMapValues(\.payload)
-            revision += 1
-            return true
-        } catch { storageError = "Personal data could not be read. Your existing store has been retained."; return false }
+        do { return accept(try Self.read(container, previous: ledger)) }
+        catch { storageError = "Personal data could not be read. Your existing store has been retained."; return false }
+    }
+
+    /// Loading every event can take time after many imports or iCloud syncs.
+    /// Retry if a local write or another refresh won the race while reading.
+    @discardableResult func reloadInBackground() async -> Bool {
+        guard let container else { return false }
+        while !Task.isCancelled {
+            let expected = revision, previous = ledger
+            do {
+                let next = try await catalogWork({ try Self.read(container, previous: previous) }, priority: .utility)
+                guard !Task.isCancelled else { return false }
+                if expected == revision { return accept(next) }
+            } catch is CancellationError { return false }
+            catch { storageError = "Personal data could not be read. Your existing store has been retained."; return false }
+        }
+        return false
     }
 
     func value<T: Decodable>(_ key: String, default fallback: T) -> T {
-        _ = revision
+        observe(key)
         guard let data = values[key], let value = try? JSONDecoder().decode(T.self, from: data) else { return fallback }
         return value
     }
-    func has(_ key: String) -> Bool { _ = revision; return values[key] != nil }
-    func keys(prefix: String) -> [String] { _ = revision; return values.keys.filter { $0.hasPrefix(prefix) } }
-    func raw(_ key: String) -> Data? { _ = revision; return values[key] }
+    func has(_ key: String) -> Bool { observe(key); return values[key] != nil }
+    func keys(prefix: String) -> [String] { observe(prefix); return values.keys.filter { $0.hasPrefix(prefix) } }
+    func raw(_ key: String) -> Data? { observe(key); return values[key] }
     func snapshotValues() -> [String: Data] { values }
     func version(_ key: String) -> String? { _ = revision; return ledger[key]?.mutationID }
     var syncChangeNeedsRelaunch: Bool { launchedWithCloud != cloudRequested }
@@ -95,24 +140,80 @@ import SportlyCore
     func remove(_ key: String) throws { try write([key: nil]) }
     func write(_ updates: [String: Data?], mutationID: String = UUID().uuidString) throws {
         guard let container else { throw StorageFailure.unavailable }
+        guard !updates.isEmpty else { return }
+        let timestamp = reserveTimestamp()
+        try Self.persist(updates, in: container, mutationID: mutationID, timestamp: timestamp)
+        publish(updates, mutationID: mutationID, timestamp: timestamp)
+    }
+
+    /// Bulk category decisions can involve thousands of records. Reserve their
+    /// order before leaving the main actor so later manual changes always win.
+    func writeBatch(_ updates: [String: Data?], mutationID: String = UUID().uuidString) async throws {
+        guard let container else { throw StorageFailure.unavailable }
+        guard !updates.isEmpty else { return }
+        let timestamp = reserveTimestamp()
+        try await Task.detached(priority: .utility) {
+            try Self.persist(updates, in: container, mutationID: mutationID, timestamp: timestamp)
+        }.value
+        publish(updates, mutationID: mutationID, timestamp: timestamp)
+    }
+
+    private func reserveTimestamp() -> Date {
+        latestWrite = max(Date.now, latestWrite.addingTimeInterval(0.000001))
+        return latestWrite
+    }
+
+    private nonisolated static func persist(_ updates: [String: Data?], in container: ModelContainer,
+                                            mutationID: String, timestamp: Date) throws {
         let context = ModelContext(container)
         context.autosaveEnabled = false
-        // Advance from the most recent known event, including after a local clock adjustment.
-        let timestamp = max(Date.now, (ledger.values.map(\.modifiedAt).max() ?? .distantPast).addingTimeInterval(0.000001))
         for (key, payload) in updates {
             let entry = PersonalEntry(key: key, payload: payload, deleted: payload == nil)
-            entry.mutationID = mutationID; entry.modifiedAt = timestamp
+            entry.mutationID = mutationID
+            entry.modifiedAt = timestamp
             context.insert(entry)
         }
         try context.save()
+    }
+
+    private func publish(_ updates: [String: Data?], mutationID: String, timestamp: Date) {
+        var changed: [String] = []
         for (key, payload) in updates {
+            if let latest = ledger[key], latest.modifiedAt > timestamp ||
+               (latest.modifiedAt == timestamp && latest.mutationID >= mutationID) { continue }
             ledger[key] = LedgerValue(payload: payload, mutationID: mutationID, modifiedAt: timestamp)
             if let payload { values[key] = payload } else { values.removeValue(forKey: key) }
+            changed.append(key)
         }
-        revision += 1
-        if updates.keys.contains(where: Self.affectsCatalog) { catalogRevision += 1 }
+        if !changed.isEmpty { recordChanges(changed) }
     }
-    private static func affectsCatalog(_ key: String) -> Bool { key.hasPrefix("channel.") || key.hasPrefix("source.") || key.hasPrefix("taxonomy.") }
+
+    // Rows that read a channel override need not refresh when an unrelated
+    // history entry, movie position, or source refresh timestamp is saved.
+    private func observe(_ key: String) {
+        if key.hasPrefix("source.") { _ = sourceRevision }
+        else if key.hasPrefix("history.") { _ = historyRevision }
+        else if key.hasPrefix("sports.") { _ = sportsRevision }
+        else if key.hasPrefix("vod.") { _ = watchRevision }
+        else if key.hasPrefix("preferences.") { _ = preferenceRevision }
+        else if PersonalLedger.isChannelFavorite(key) { _ = favoriteRevision }
+        else if key.hasPrefix("channel.") { _ = catalogRevision; _ = favoriteRevision }
+        else if key.hasPrefix("taxonomy.") { _ = catalogRevision }
+        else { _ = revision }
+    }
+    private func recordChanges(_ keys: some Collection<String>) {
+        revision += 1
+        if keys.contains(where: Self.affectsCatalog) { catalogRevision += 1 }
+        if keys.contains(where: PersonalLedger.isChannelFavorite) { favoriteRevision += 1 }
+        if keys.contains(where: { $0.hasPrefix("source.") }) { sourceRevision += 1 }
+        if keys.contains(where: { $0.hasPrefix("history.") }) { historyRevision += 1 }
+        if keys.contains(where: { $0.hasPrefix("sports.") }) { sportsRevision += 1 }
+        if keys.contains(where: { $0.hasPrefix("vod.") }) { watchRevision += 1 }
+        if keys.contains(where: { $0.hasPrefix("preferences.") }) { preferenceRevision += 1 }
+    }
+    private static func affectsCatalog(_ key: String) -> Bool {
+        (key.hasPrefix("channel.") && !PersonalLedger.isChannelFavorite(key)) || key.hasPrefix("source.") || key.hasPrefix("taxonomy.")
+    }
     func refreshCloudStatus() async {
         guard cloudConfigured else { return }
         cloudStatusChecks += 1; updateSyncActivity()
@@ -127,7 +228,7 @@ import SportlyCore
             @unknown default: cloudStatus = "iCloud status is unavailable."
             }
         } catch { cloudStatus = "iCloud connection unavailable. Local changes are saved." }
-        reload()
+        await reloadInBackground()
     }
     func handleCloudEvent(_ event: NSPersistentCloudKitContainer.Event) {
         guard cloudConfigured else { return }
