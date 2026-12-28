@@ -15,9 +15,12 @@ import Observation
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private let cache = TMDBCache()
 
-    init() { refresh() }
-
-    func refresh() { configured = token() != nil }
+    func refresh() async {
+        let version = generation, account = Self.account
+        let available = try? await catalogWork { try KeychainStore.read(account)?.isEmpty == false }
+        guard !Task.isCancelled, version == generation else { return }
+        configured = available == true
+    }
 
     func save(_ value: String) throws {
         let token = value.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -25,14 +28,14 @@ import Observation
         guard TMDBToken.isReadAccessToken(token) else { throw TokenError.format }
         try KeychainStore.write(Data(token.utf8), account: Self.account, thisDeviceOnly: true)
         lastProblem = nil; blocked = false; generation += 1
-        refresh()
+        configured = true
     }
 
     /// Also forgets everything fetched with it.
     func remove() throws {
         try KeychainStore.remove(Self.account)
         lastProblem = nil; blocked = false; generation += 1
-        refresh()
+        configured = false
         Task { await cache.removeAll() }
     }
 
@@ -48,7 +51,7 @@ import Observation
     /// fresh, and while TMDB can't be reached.
     func title(for lookup: TMDBLookup, searching: Bool = true) async -> TMDBTitle? {
         guard configured else { return nil }
-        let client = makeClient()
+        let client = await makeClient()
         if let id = lookup.tmdbID, let title = await details(lookup.kind, id: id, client: client) {
             await remember(TMDBMatchRecord(tmdbID: id, saved: .now, evidence: lookup.evidence), for: lookup.key, client: client)
             return title
@@ -76,7 +79,7 @@ import Observation
         guard configured else { return nil }
         let saved = await cache.collection(id)
         if let saved, saved.isFresh(at: .now) { return saved }
-        guard let client = makeClient() else { return saved }
+        guard let client = await makeClient() else { return saved }
         do {
             guard let collection = TMDBDecode.collection(try await client.get(TMDBEndpoint.collection(id)), fetched: .now) else { return saved }
             if isCurrent(client) { await cache.save(collection) }
@@ -130,9 +133,11 @@ import Observation
         await cache.saveMatch(record, for: key)
     }
 
-    private func makeClient() -> TMDBClient? {
-        guard !blocked, let token = token() else { return nil }
-        return TMDBClient(token: token, generation: generation)
+    private func makeClient() async -> TMDBClient? {
+        let version = generation, account = Self.account
+        guard configured, !blocked, let data = try? await catalogWork({ try KeychainStore.read(account) }),
+              !Task.isCancelled, generation == version, !blocked, let token = String(data: data, encoding: .utf8), !token.isEmpty else { return nil }
+        return TMDBClient(token: token, generation: version)
     }
 
     /// Whether `client` was made with the current token.
@@ -143,11 +148,6 @@ import Observation
         guard isCurrent(client), let failure = error as? TMDBFailure, failure == .credentials else { return }
         blocked = true
         lastProblem = failure.errorDescription
-    }
-
-    private func token() -> String? {
-        guard let data = try? KeychainStore.read(Self.account), let token = String(data: data, encoding: .utf8), !token.isEmpty else { return nil }
-        return token
     }
 
     enum TokenError: LocalizedError {

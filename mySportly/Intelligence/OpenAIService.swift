@@ -6,40 +6,59 @@ import Observation
 @MainActor @Observable final class OpenAIService {
     static let account = "openai-api-key"
     private(set) var configured = false
+    private(set) var generation = 0
+    @ObservationIgnored var onKeyChanged: (() -> Void)?
     private(set) var lastProblem: String?
     /// Set after an authentication or quota failure; cleared by a new key or the next foreground.
     private(set) var blocked = false
 
-    init() { refresh() }
-
-    func refresh() { configured = key() != nil }
+    func refresh() async {
+        let version = generation, account = Self.account
+        let available = try? await catalogWork { try KeychainStore.read(account)?.isEmpty == false }
+        guard !Task.isCancelled, version == generation else { return }
+        configured = available == true
+    }
 
     func save(_ value: String) throws {
         let key = value.trimmingCharacters(in: .whitespacesAndNewlines)
         guard key.hasPrefix("sk-"), key.count >= 20, key.count < 512, !key.contains(where: \.isWhitespace) else { throw KeyError.format }
         try KeychainStore.write(Data(key.utf8), account: Self.account)
         lastProblem = nil; blocked = false
-        refresh()
+        configured = true
+        generation += 1
+        onKeyChanged?()
     }
 
     func remove() throws {
         try KeychainStore.remove(Self.account)
         lastProblem = nil; blocked = false
-        refresh()
+        configured = false
+        generation += 1
+        onKeyChanged?()
     }
 
     /// The key for a background job, unless a credential or quota failure paused AI.
-    func activeKey() -> String? { blocked ? nil : key() }
+    func activeKey() async -> String? {
+        guard configured, !blocked else { return nil }
+        let version = generation, account = Self.account
+        let data = try? await catalogWork { try KeychainStore.read(account) }
+        guard !Task.isCancelled, configured, !blocked, version == generation, let data else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
 
     /// Interprets a search the local matcher couldn't. Nil on any failure or timeout.
     func interpret(_ query: String, teams: [String], leagues: [String], languages: [String]) async -> SearchIntent? {
-        guard !blocked, let key = key() else { return nil }
-        let questions = SearchFallback.questions(query: String(query.prefix(200)), teams: teams, leagues: leagues, languages: languages)
+        guard CatalogPass.maySend(query), let key = await activeKey() else { return nil }
+        let version = generation
+        guard let questions = try? await catalogWork({
+            SearchFallback.questions(query: String(query.prefix(200)), teams: teams, leagues: leagues, languages: languages)
+        }), !Task.isCancelled, generation == version else { return nil }
         do {
             let answers = try await DecisionsClient(key: key).answers(input: SearchFallback.input, questions: questions, timeout: 4)
+            guard generation == version, !Task.isCancelled else { return nil }
             return SearchFallback.intent(from: answers)
         } catch {
-            report(error)
+            if generation == version, !Task.isCancelled { report(error) }
             return nil
         }
     }
@@ -54,11 +73,6 @@ import Observation
     }
     func succeeded() { lastProblem = nil }
     func foregrounded() { if lastProblem != nil, configured { blocked = false } }
-
-    private func key() -> String? {
-        guard let data = try? KeychainStore.read(Self.account), let key = String(data: data, encoding: .utf8), !key.isEmpty else { return nil }
-        return key
-    }
 
     enum KeyError: LocalizedError {
         case format

@@ -60,6 +60,11 @@ struct PlayerScreen: View {
             .accessibilityLabel("Native video player")
             .accessibilityIdentifier("stream-preview")
             .accessibilityValue(store.playback.hasVideoFrame ? "Video ready" : "Waiting for video")
+            .overlay {
+                if verticalSizeClass == .compact || store.watchingTwo {
+                    PlaybackIssue(controller: store.playback)
+                }
+            }
         Group {
             if verticalSizeClass == .compact {
                 if store.watchingTwo {
@@ -73,7 +78,11 @@ struct PlayerScreen: View {
                     video.ignoresSafeArea().background(.black)
                         // The native controls can't hold our menu on iPhone, so a
                         // Streams button shows on tap and fades with them.
-                        .overlay(alignment: .top) { RevealedStreams(reveal: reveal).padding(.top, 8) }
+                        .overlay(alignment: .top) {
+                            if store.playback.errorMessage == nil, !store.playback.videoUnavailable {
+                                RevealedStreams(reveal: reveal).padding(.top, 8)
+                            }
+                        }
                         .onAppear { reveal.reveal() }
                 }
             } else {
@@ -111,6 +120,14 @@ struct PlayerScreen: View {
                 }
             }
         }
+        .onAppear {
+            store.playback.setWatchingScreen(true)
+            store.secondPlayback.setWatchingScreen(true)
+        }
+        .onDisappear {
+            store.playback.setWatchingScreen(false)
+            store.secondPlayback.setWatchingScreen(false)
+        }
         .sheet(isPresented: $choosingSecond) { SecondStreamPicker() }
     }
 }
@@ -124,12 +141,8 @@ private struct SecondTile: View {
         NativePlayerView(player: second.player, controls: false, pictureInPicture: false, onDisplayChange: second.videoDisplayChanged)
             .background(.black)
             .overlay {
-                if let error = second.errorMessage {
-                    VStack(spacing: 8) {
-                        Text(error).font(.footnote).multilineTextAlignment(.center)
-                        Button("Try Again") { second.retry() }.buttonStyle(.glass)
-                    }
-                    .foregroundStyle(.white).padding()
+                if second.errorMessage != nil || second.videoUnavailable {
+                    PlaybackIssue(controller: second, second: true)
                 } else if second.isLoading {
                     ProgressView().tint(.white)
                 }
@@ -240,41 +253,50 @@ private struct PlayerDetails: View {
     }
 }
 
-/// "Streams": the feeds for what's playing, current one checked. Hidden when
-/// there's only one.
-struct StreamsMenu: View {
-    @Environment(AppStore.self) private var store
+/// Retry and alternatives remain reachable even with the native controls hidden.
+private struct PlaybackIssue: View {
+    let controller: PlaybackController
+    var second = false
 
     var body: some View {
-        let feeds = store.playerFeeds
-        if feeds.count > 1, let current = store.playback.channel {
+        if let message = controller.errorMessage ?? (controller.videoUnavailable ? controller.playbackNotice : nil) {
+            VStack(spacing: 8) {
+                Text(message).font(.footnote).multilineTextAlignment(.center).lineLimit(4)
+                HStack {
+                    Button("Try Again") { controller.retry() }.buttonStyle(.glass)
+                    StreamsMenu(second: second)
+                }
+            }
+            .foregroundStyle(.white).padding(10)
+            .background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 14))
+        }
+    }
+}
+
+/// Always keep the selected stream. Only choosing an item changes the feed.
+struct StreamsMenu: View {
+    @Environment(AppStore.self) private var store
+    var second = false
+
+    var body: some View {
+        let feeds = store.playerFeeds(second: second)
+        if feeds.count > 1, let current = (second ? store.secondPlayback : store.playback).channel {
+            let labels = store.streamLabels(feeds)
             Menu {
-                Picker("Streams", selection: Binding(get: { current.id }, set: { store.selectPlayerFeed($0) })) {
-                    ForEach(feeds) { feed in Text(feedLabel(feed, in: feeds)).tag(feed.id) }
+                Picker("Streams", selection: Binding(get: { current.id }, set: { store.selectPlayerFeed($0, second: second) })) {
+                    ForEach(feeds) { feed in
+                        let label = labels[feed.id] ?? feed.name
+                        Text(store.isInLineup(feed) ? label : "\(label) · Outside lineup").tag(feed.id)
+                    }
                 }
             } label: {
                 Label("Streams", systemImage: "antenna.radiowaves.left.and.right")
                     .font(.subheadline.weight(.semibold))
             }
             .buttonStyle(.glass)
-            .accessibilityValue(feedLabel(current, in: feeds))
-            .accessibilityIdentifier("player-stream-picker")
+            .accessibilityValue(labels[current.id] ?? current.name)
+            .accessibilityIdentifier(second ? "second-stream-picker" : "player-stream-picker")
         }
-    }
-
-    /// Merged feeds share a display name, so tell them apart by quality,
-    /// provider, then position.
-    private func feedLabel(_ feed: Channel, in feeds: [Channel]) -> String {
-        let multipleSources = Set(feeds.map(\.sourceID)).count > 1
-        func base(_ channel: Channel) -> String {
-            let quality = channel.quality.isEmpty || channel.quality == "Auto" ? nil : channel.quality
-            let source = multipleSources ? store.sources.first { $0.id == channel.sourceID }?.name : nil
-            return [store.name(channel), quality, source].compactMap { $0 }.joined(separator: " · ")
-        }
-        let label = base(feed)
-        let twins = feeds.filter { base($0) == label }
-        guard twins.count > 1, let position = twins.firstIndex(where: { $0.id == feed.id }) else { return label }
-        return "\(label) · Feed \(position + 1)"
     }
 }
 

@@ -10,15 +10,25 @@ extension AppStore {
     func loadVOD(force: Bool = false) async {
         await vod.setLanguages(vodLanguages)
         await vod.apply(aiResults.vod)
-        let hadContent = vod.hasContent
+        let previousCatalog = vod.catalogRevision
+        backgroundTime.begin("vod")
+        vodLeftScreen = false
         await vod.load(sources: sources, provider: provider, cache: cache, demo: demo, force: force)
+        backgroundTime.end("vod")
+        // Leaving the app mid-download dropped the connection: try once more on return.
+        if vodLeftScreen, vod.refreshProblem != nil || vod.isFailed {
+            vodLeftScreen = false
+            await AppActivity.waitUntilActive()
+            await vod.load(sources: sources, provider: provider, cache: cache, demo: demo, force: true)
+        }
+        vodLeftScreen = false
         // New titles get tidied without waiting for the next launch.
-        if vod.hasContent && (!hadContent || force) { runAIJobs() }
+        if vod.hasContent && previousCatalog != vod.catalogRevision { runAIJobsIfInputsChanged() }
     }
 
     /// Saved progress by item, decoded once per change to personal data.
     private var savedProgress: [String: WatchProgress] {
-        let revision = personal.revision
+        let revision = personal.watchRevision
         if savedProgressCache.revision == revision { return savedProgressCache.items }
         var all: [String: WatchProgress] = [:]
         for key in personal.keys(prefix: "vod.progress.") {
@@ -72,9 +82,11 @@ extension AppStore {
     }
     /// From a show's poster: the episode in progress, else the next one.
     func playNext(of show: Series) {
-        Task {
-            guard let detail = await vod.detail(for: show, provider: provider, demo: demo),
-                  let episode = ContinueWatching.upNext(in: detail, progress: watchProgress) else {
+        pendingEpisode?.cancel()
+        pendingEpisode = Task {
+            let found = await vod.detail(for: show, provider: provider, demo: demo)
+            guard !Task.isCancelled else { return }
+            guard let detail = found, let episode = ContinueWatching.upNext(in: detail, progress: watchProgress) else {
                 inform("Nothing to play", "This show’s episodes aren’t available right now."); return
             }
             play(episode, of: show, in: detail)
@@ -82,8 +94,10 @@ extension AppStore {
     }
     func playUpNext() {
         guard let next = vodUpNext else { return }
-        Task {
+        pendingEpisode?.cancel()
+        pendingEpisode = Task {
             let detail = await vod.detail(for: next.show, provider: provider, demo: demo)
+            guard !Task.isCancelled, vodUpNext?.episode.id == next.episode.id else { return }
             play(next.episode, of: next.show, in: detail, fromStart: true)
         }
     }
@@ -97,9 +111,11 @@ extension AppStore {
         if watched, item.kind == .movie, isInWatchLater(item.itemID) { removeFromWatchLater(item.itemID) }
     }
     /// The provider's own file, for another app to play.
-    func externalMediaURL(_ item: WatchProgress) -> URL? {
+    func externalMediaURL(_ item: WatchProgress) async -> URL? {
         if demo { return SampleVOD.streamURL }
-        guard let secrets = try? KeychainStore.credentials(item.sourceID) else { return nil }
+        guard sources.contains(where: { $0.id == item.sourceID }),
+              let secrets = try? await catalogWork({ try KeychainStore.credentials(item.sourceID) }),
+              sources.contains(where: { $0.id == item.sourceID }) else { return nil }
         return try? provider.vodURL(kind: item.kind, providerID: item.providerID, container: item.container, secrets: secrets)
     }
 
@@ -130,7 +146,7 @@ extension AppStore {
     // MARK: Watch Later
 
     private var savedWatchLater: [String: WatchLaterItem] {
-        let revision = personal.revision
+        let revision = personal.watchRevision
         if savedWatchLaterCache.revision == revision { return savedWatchLaterCache.items }
         var all: [String: WatchLaterItem] = [:]
         for key in personal.keys(prefix: "vod.later.") {

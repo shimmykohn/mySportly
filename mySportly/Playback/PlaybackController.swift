@@ -6,11 +6,6 @@ import MediaPlayer
 import Observation
 import SwiftUI
 
-struct PlaybackAlternative {
-    let channel: Channel
-    let url: URL
-}
-
 @MainActor @Observable final class PlaybackController {
     /// What the video views show: the app's own player, or the engine's
     /// while it plays a file the system player can't open.
@@ -25,7 +20,6 @@ struct PlaybackAlternative {
     private(set) var videoUnavailable = false
     private(set) var playbackNotice: String?
     var errorMessage: String?
-    var onFailure: (() -> Void)?
     var quality: StreamQuality = .automatic { didSet { applyQuality() } }
     var supportsQualityPreference: Bool { currentURL?.pathExtension.lowercased() == "m3u8" }
     private var itemObservation: NSKeyValueObservation?
@@ -37,7 +31,13 @@ struct PlaybackAlternative {
     private var preparationTask: Task<Void, Never>?
     private var stallTask: Task<Void, Never>?
     private var videoTask: Task<Void, Never>?
-    private var alternatives: [PlaybackAlternative] = []
+    private(set) var timing: PlaybackTiming?
+    @ObservationIgnored private var resolveAddress: (@Sendable () throws -> URL)?
+    @ObservationIgnored var onStarted: ((Channel) -> Void)?
+    @ObservationIgnored var onVideoStarted: ((Channel) -> Void)?
+    @ObservationIgnored private var reportedVideo = false
+    @ObservationIgnored private var watchingScreen = false
+    private var startedThisItem = false
     private var wantsPlayback = false
     private var audioReady = false
     private var startedImmediately = false
@@ -84,12 +84,30 @@ struct PlaybackAlternative {
         timeObservation = player.observe(\.timeControlStatus, options: [.initial, .new]) { [weak self] player, _ in
             Task { @MainActor [weak self] in
                 guard let self, self.player === player else { return }
-                self.isPlaying = player.timeControlStatus == .playing
-                if player.timeControlStatus == .paused, self.audioReady, self.preparationTask == nil, player.currentItem?.status == .readyToPlay {
+                let status = player.timeControlStatus
+                guard self.channel != nil, self.errorMessage == nil else { return }
+                self.isPlaying = status == .playing
+                if self.isPlaying {
+                    self.wantsPlayback = true
+                    self.startedThisItem = true
+                    self.stallTask?.cancel(); self.stallTask = nil
+                    self.startTimeout?.cancel(); self.startTimeout = nil
+                    if self.timing?.playingMilliseconds == nil, let channel = self.channel {
+                        self.timing?.mark(.playing)
+                        self.onStarted?(channel)
+                    }
+                    self.confirmVideoIfPlaying()
+                } else if status == .paused, self.audioReady, self.preparationTask == nil, self.retryTask == nil,
+                          player.currentItem?.status == .readyToPlay, self.startedThisItem, self.wantsPlayback {
+                    // A pause from AVKit (including PiP) must not turn into a reconnect.
                     self.wantsPlayback = false
+                    self.cancelWatchdogs()
+                    self.reportProgress()
+                } else if status == .waitingToPlayAtSpecifiedRate, self.audioReady {
+                    self.wantsPlayback = true
+                    if self.startedThisItem, !self.usesEngine { self.waitForStallRecovery() }
                 }
-                self.isLoading = self.wantsPlayback && (!self.audioReady || self.preparationTask != nil || player.timeControlStatus == .waitingToPlayAtSpecifiedRate)
-                if self.isPlaying { self.stallTask?.cancel(); self.stallTask = nil; self.startTimeout?.cancel(); self.startTimeout = nil }
+                self.isLoading = self.wantsPlayback && (!self.audioReady || self.preparationTask != nil || self.retryTask != nil || status == .waitingToPlayAtSpecifiedRate)
                 self.updateNowPlaying()
             }
         }
@@ -105,24 +123,69 @@ struct PlaybackAlternative {
         observe(next)
     }
 
-    func play(_ channel: Channel, url: URL, title: String?, preferredLanguage: String, alternates: [PlaybackAlternative] = [], live: Bool = true, startAt: Double? = nil) {
+    func play(_ channel: Channel, url: URL, title: String?, preferredLanguage: String, live: Bool = true, startAt: Double? = nil) {
+        select(channel, title: title, preferredLanguage: preferredLanguage, live: live, startAt: startAt)
+        start(url)
+    }
+
+    /// Publish the selection immediately. Keychain and URL construction can
+    /// block on the device, so they must not hold up the presentation animation.
+    func play(_ channel: Channel, title: String?, preferredLanguage: String, live: Bool = true, startAt: Double? = nil,
+              resolve: @escaping @Sendable () throws -> URL) {
+        select(channel, title: title, preferredLanguage: preferredLanguage, live: live, startAt: startAt)
+        resolveAddress = resolve
+        resolveAndStart()
+    }
+
+    private func select(_ channel: Channel, title: String?, preferredLanguage: String, live: Bool, startAt: Double?) {
+        let selection = ContinuousClock.now
         if self.channel?.id != channel.id { previous = self.channel }
         reportProgress()
-        cancelPending(); stopEngine()
+        cancelPending(); clearItemObservers(); stopEngine()
+        if player.currentItem != nil { player.pause(); player.replaceCurrentItem(with: nil) }
         isLive = live; pendingStart = startAt; reachedEnd = false
-        self.channel = channel; currentURL = url; self.title = title; self.preferredLanguage = preferredLanguage
-        if !live { watchStart() }
-        alternatives = Array(alternates.filter { $0.channel.id != channel.id }.prefix(2))
+        self.channel = channel; currentURL = nil; self.title = title; self.preferredLanguage = preferredLanguage
+        resolveAddress = nil
+        reportedVideo = false
+        timing = PlaybackTiming(live: live, at: selection)
+        if watchingScreen { timing?.mark(.playerShown, at: selection) }
         videoUnavailable = false; playbackNotice = nil
         attempts = 0; errorMessage = nil
-        player.pause()
-        player.replaceCurrentItem(with: nil)
-        wantsPlayback = true
+        isPlaying = false; isLoading = true; audioReady = false; hasVideoFrame = false
+        startedThisItem = false; wantsPlayback = true
+    }
+
+    private func resolveAndStart() {
+        guard let resolveAddress else { return }
+        let token = sessionID
+        isLoading = true
+        watchStart()
+        preparationTask = Task { [weak self] in
+            do {
+                let url = try await catalogWork(resolveAddress)
+                guard let self, !Task.isCancelled, self.sessionID == token else { return }
+                self.preparationTask = nil
+                self.start(url)
+            } catch {
+                guard let self, !Task.isCancelled, self.sessionID == token else { return }
+                self.preparationTask = nil
+                self.fail("Couldn’t open this source. Check its connection details in Settings.")
+            }
+        }
+    }
+
+    private func start(_ url: URL) {
+        resolveAddress = nil
+        currentURL = url
+        timing?.mark(.addressReady)
         preparePlayback()
     }
+
     private func preparePlayback() {
         let token = sessionID
-        isLoading = true; audioReady = false; hasVideoFrame = false
+        isLoading = wantsPlayback; audioReady = false; hasVideoFrame = false
+        startedThisItem = false
+        if startTimeout == nil || !isLive { watchStart() }
         if usesEngine { loadEngine(token: token); return }
         // Loading the asset and setting up audio are independent. Start the
         // single player item now so network startup overlaps audio activation.
@@ -133,11 +196,11 @@ struct PlaybackAlternative {
                 guard !Task.isCancelled, sessionID == token else { return }
                 preparationTask = nil
                 audioReady = true
-                if wantsPlayback { player.play(); startAvailableMedia() }
+                if wantsPlayback && pendingStart == nil { player.play(); startAvailableMedia() }
             } catch {
                 guard !Task.isCancelled, sessionID == token else { return }
-                preparationTask = nil; isLoading = false
-                errorMessage = "Audio output could not be activated. Try again after other audio activity finishes."
+                preparationTask = nil
+                fail("Audio output could not be activated. Try again after other audio activity finishes.")
             }
         }
     }
@@ -150,8 +213,8 @@ struct PlaybackAlternative {
                 audioReady = true
             } catch {
                 guard !Task.isCancelled, sessionID == token else { return }
-                preparationTask = nil; isLoading = false
-                errorMessage = "Audio output could not be activated. Try again after other audio activity finishes."
+                preparationTask = nil
+                fail("Audio output could not be activated. Try again after other audio activity finishes.")
                 return
             }
             do {
@@ -184,8 +247,9 @@ struct PlaybackAlternative {
         let engine = try AetherEngine()
         // Publishers fire while the engine is changing; act once it has.
         engine.$currentAVPlayer.sink { [weak self] player in
+            let token = self?.sessionID
             Task { @MainActor [weak self] in
-                guard let self, self.usesEngine, let player, self.errorMessage == nil else { return }
+                guard let self, self.sessionID == token, self.usesEngine, let player, self.errorMessage == nil else { return }
                 self.show(player)
             }
         }.store(in: &engineSinks)
@@ -231,16 +295,19 @@ struct PlaybackAlternative {
         clearItemObservers()
         let item = AVPlayerItem(url: url)
         applyQuality(to: item)
-        startedImmediately = false; hasVideoFrame = false
+        startedImmediately = false; startedThisItem = false; hasVideoFrame = false
         let token = sessionID
         itemObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
             Task { @MainActor [weak self] in
                 guard let self, self.sessionID == token, self.player.currentItem === item else { return }
                 if item.status == .failed { self.recover() }
                 if item.status == .readyToPlay {
+                    self.timing?.mark(.itemReady)
                     if let start = self.pendingStart {
                         await self.player.seek(to: CMTime(seconds: start, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+                        guard self.sessionID == token, self.player.currentItem === item, self.errorMessage == nil else { return }
                         self.pendingStart = nil
+                        if self.audioReady && self.wantsPlayback { self.player.play() }
                     }
                     self.startAvailableMedia()
                     self.watchForVideo(on: item, token: token)
@@ -256,14 +323,23 @@ struct PlaybackAlternative {
         }
         endObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.didPlayToEndTimeNotification, object: item, queue: .main) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, self.sessionID == token, self.player.currentItem === item, !self.isLive else { return }
-                self.reachedEnd = true; self.reportProgress()
+                guard let self, self.sessionID == token, self.player.currentItem === item else { return }
+                self.reachedEnd = true
+                if self.isLive {
+                    // A closed live playlist should not freeze on the last frame.
+                    // The same retry budget and address apply as for a disconnect.
+                    self.recover()
+                } else {
+                    self.reportProgress()
+                }
             }
         }
         failedObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.failedToPlayToEndTimeNotification, object: item, queue: .main) { [weak self] _ in Task { @MainActor [weak self] in if self?.sessionID == token, self?.player.currentItem === item { self?.recover() } } }
         stalledObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.playbackStalledNotification, object: item, queue: .main) { [weak self] _ in Task { @MainActor [weak self] in if self?.sessionID == token, self?.player.currentItem === item { self?.waitForStallRecovery() } } }
+        reachedEnd = false
+        player.actionAtItemEnd = isLive ? .none : .pause
         player.replaceCurrentItem(with: item); isLoading = wantsPlayback
-        if audioReady && wantsPlayback { player.play() }
+        if audioReady && wantsPlayback && pendingStart == nil { player.play() }
         updateNowPlaying()
     }
     private func applyQuality(to item: AVPlayerItem? = nil) {
@@ -282,10 +358,29 @@ struct PlaybackAlternative {
         // throughput estimate. Keep automatic buffering enabled for later stalls.
         player.playImmediately(atRate: 1)
     }
+    func setWatchingScreen(_ visible: Bool) {
+        watchingScreen = visible
+        if visible, channel != nil { timing?.mark(.playerShown) }
+        if visible, !usesEngine, wantsPlayback, let item = player.currentItem {
+            watchForVideo(on: item, token: sessionID)
+        }
+    }
+
+    private func confirmVideoIfPlaying() {
+        guard !reportedVideo, isLive, isPlaying, hasVideoFrame || player.isExternalPlaybackActive, let channel else { return }
+        reportedVideo = true
+        onVideoStarted?(channel)
+    }
+
     func videoDisplayChanged(_ ready: Bool, item: AVPlayerItem?) {
         guard let item, player.currentItem === item else { return }
         hasVideoFrame = ready
-        if ready { videoUnavailable = false; videoTask?.cancel(); videoTask = nil }
+        if ready {
+            if timing?.frameMilliseconds == nil { timing?.mark(.firstFrame) }
+            confirmVideoIfPlaying()
+            if videoUnavailable { playbackNotice = nil }
+            videoUnavailable = false; videoTask?.cancel(); videoTask = nil
+        }
     }
     private func watchForVideo(on item: AVPlayerItem, token: UUID) {
         guard videoTask == nil, !hasVideoFrame, !videoUnavailable else { return }
@@ -294,67 +389,63 @@ struct PlaybackAlternative {
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(1)) } catch { return }
                 guard sessionID == token, player.currentItem === item, wantsPlayback else { videoTask = nil; return }
-                if hasVideoFrame || item.presentationSize.width > 0 || player.isExternalPlaybackActive { videoTask = nil; return }
+                if hasVideoFrame || inPictureInPicture || player.isExternalPlaybackActive { videoTask = nil; return }
+                // A declared resolution alone does not prove AVKit drew a frame.
+                // Only expect a local picture while a player is actually visible.
+                if !watchingScreen && item.presentationSize.width > 0 { videoTask = nil; return }
+                guard UIApplication.shared.applicationState == .active else { audibleSeconds = 0; continue }
                 if player.timeControlStatus == .playing { audibleSeconds += 1 }
                 guard audibleSeconds >= 8 else { continue }
                 videoTask = nil
-                if !alternatives.isEmpty {
-                    let next = alternatives.removeFirst()
-                    let remaining = alternatives
-                    let originalPrevious = previous
-                    // Replace the old item before opening the next feed. Never
-                    // preflight several streams against a one-connection account.
-                    player.pause(); player.replaceCurrentItem(with: nil)
-                    play(next.channel, url: next.url, title: title, preferredLanguage: preferredLanguage, alternates: remaining)
-                    previous = originalPrevious
-                    playbackNotice = "Switched to another feed because the first supplied no video."
-                } else {
-                    videoUnavailable = true
-                    playbackNotice = "This feed has audio but no playable video. Choose another stream below."
-                }
+                // A silent switch can change language, picture quality or
+                // commentary. Keep this feed open until the viewer chooses.
+                videoUnavailable = true
+                playbackNotice = "Video hasn’t appeared on this feed."
                 return
             }
         }
     }
     private func waitForStallRecovery() {
-        guard wantsPlayback, stallTask == nil else { return }
-        isLoading = true
+        guard wantsPlayback, startedThisItem, stallTask == nil, retryTask == nil, !usesEngine else { return }
+        timing?.stalled()
+        if player.timeControlStatus != .playing { isLoading = true }
         let token = sessionID, item = player.currentItem
         stallTask = Task {
-            do { try await Task.sleep(for: .seconds(15)) } catch { return }
+            do { try await Task.sleep(for: .seconds(PlaybackRecovery.stallSeconds)) } catch { return }
             guard sessionID == token, wantsPlayback, player.currentItem === item else { return }
             stallTask = nil
-            if player.timeControlStatus != .playing { recover() }
+            if player.timeControlStatus != .playing { recover(stalled: true) } else { isLoading = false }
         }
     }
     private func selectAudio(on item: AVPlayerItem, token: UUID) async {
         guard let group = try? await item.asset.loadMediaSelectionGroup(for: .audible), sessionID == token, player.currentItem === item else { return }
         if let option = group.options.first(where: { $0.extendedLanguageTag?.hasPrefix(preferredLanguage) == true || $0.locale?.language.languageCode?.identifier == preferredLanguage }) { item.select(option, in: group) }
     }
-    /// A movie or episode that hasn't started after 30 s won't: say so
-    /// instead of showing "Connecting…" indefinitely.
+    /// Bound silent connections even if AVPlayer never reports a failure or stall.
     private func watchStart() {
-        let token = sessionID
-        // Reading a file's index over the network takes the engine longer.
-        let limit = usesEngine ? 90 : 30
+        startTimeout?.cancel()
+        guard wantsPlayback else { startTimeout = nil; return }
+        let token = sessionID, limit = PlaybackRecovery.startupSeconds(live: isLive, engine: usesEngine)
         startTimeout = Task {
             do { try await Task.sleep(for: .seconds(limit)) } catch { return }
-            guard sessionID == token, wantsPlayback, !isLive, !isPlaying else { return }
-            fail("This title didn’t start. Your provider may not be sending it right now; try again later or choose another title.")
+            guard sessionID == token, wantsPlayback, !startedThisItem, !isPlaying else { return }
+            fail(isLive ? "This stream didn’t start within 20 seconds. Try again or check your connection."
+                        : "This title didn’t start. Try again later or choose another title.")
         }
     }
     private func fail(_ message: String) {
         wantsPlayback = false; isLoading = false; isPlaying = false
-        retryTask?.cancel(); retryTask = nil
+        cancelPending()
         if usesEngine {
             reportProgress()
             // Try Again picks up where it stopped.
             if pendingStart == nil, let position = engine?.currentTime, position > 0 { pendingStart = position }
-            preparationTask?.cancel(); preparationTask = nil
             stopEngine()
         }
         player.pause()
-        errorMessage = message; onFailure?()
+        clearItemObservers()
+        if player.currentItem != nil { player.replaceCurrentItem(with: nil) }
+        errorMessage = message
     }
     /// Network trouble is worth retrying; a file the player can't read isn't.
     private func isNetworkFailure(_ error: Error?) -> Bool {
@@ -366,50 +457,71 @@ struct PlaybackAlternative {
         }
         return false
     }
-    private func recover() {
+    private func recover(stalled: Bool = false) {
         guard wantsPlayback, retryTask == nil, currentURL != nil else { return }
-        let failure = PlaybackFailure(error: player.currentItem?.error)
-        if !isLive, failure.httpStatus == nil, !isNetworkFailure(player.currentItem?.error) { fail(failure.message); return }
-        guard failure.shouldRetry, attempts < 3 else {
-            wantsPlayback = false; isLoading = false; isPlaying = false
-            player.pause()
-            errorMessage = failure.message; onFailure?(); return
+        let error = player.currentItem?.error
+        let failure = PlaybackFailure(error: error)
+        if !isLive, pendingStart == nil {
+            let position = player.currentTime().seconds
+            if position.isFinite, position > 0 { pendingStart = position }
         }
+        guard let delay = PlaybackRecovery.retryDelay(for: failure, attempts: attempts, live: isLive,
+                                                       network: stalled || isNetworkFailure(error)) else {
+            fail(failure.message)
+            return
+        }
+        cancelWatchdogs()
         isLoading = true
-        // Movies and episodes reconnect where they were.
-        if !isLive, pendingStart == nil, player.currentTime().seconds.isFinite, player.currentTime().seconds > 0 { pendingStart = player.currentTime().seconds }
-        attempts += 1; let token = sessionID; let delay = attempts * 2
+        attempts += 1
+        let token = sessionID
         retryTask = Task {
             do { try await Task.sleep(for: .seconds(delay)) } catch { return }
             guard !Task.isCancelled, sessionID == token, wantsPlayback else { return }
-            retryTask = nil; replaceItem()
+            retryTask = nil
+            // A slow buffer may have recovered during the backoff.
+            if stalled, player.timeControlStatus == .playing { pendingStart = nil; isLoading = false; return }
+            timing?.reconnected()
+            watchStart()
+            if audioReady || preparationTask != nil { replaceItem() }
+            else { preparePlayback() }
         }
     }
     func retry() {
+        guard channel != nil else { return }
         cancelPending(); attempts = 0; errorMessage = nil; videoUnavailable = false; playbackNotice = nil; wantsPlayback = true
-        if !isLive { watchStart() }
-        preparePlayback()
+        reachedEnd = false; isPlaying = false
+        reportedVideo = false
+        let selection = ContinuousClock.now
+        timing = PlaybackTiming(live: isLive, at: selection)
+        if watchingScreen { timing?.mark(.playerShown, at: selection) }
+        if let url = currentURL { start(url) } else { resolveAndStart() }
     }
     func toggle() { isPlaying ? pause() : resume() }
     func pause() {
         reportProgress()
         wantsPlayback = false
-        retryTask?.cancel(); retryTask = nil; stallTask?.cancel(); stallTask = nil
-        videoTask?.cancel(); videoTask = nil
+        retryTask?.cancel(); retryTask = nil
+        cancelWatchdogs()
         if usesEngine { engine?.pause() } else { player.pause() }
         isPlaying = false; isLoading = false; updateNowPlaying()
     }
     func resume() {
-        guard currentURL != nil else { return }
+        guard channel != nil else { return }
+        if errorMessage != nil || reachedEnd { retry(); return }
         wantsPlayback = true
+        if !startedThisItem { isLoading = true; watchStart() }
+        guard currentURL != nil else { return }
         if usesEngine {
             // A failed or finished session can't be revived; it is loaded again.
-            if errorMessage != nil || reachedEnd || engine?.state == .idle { reachedEnd = false; if preparationTask == nil { retry() } }
+            if engine?.state == .idle { reachedEnd = false; if preparationTask == nil { retry() } }
             else { engine?.play() }
             updateNowPlaying(); return
         }
         if player.currentItem?.status == .failed { retry(); return }
-        if audioReady { player.play(); startAvailableMedia(); if let item = player.currentItem { watchForVideo(on: item, token: sessionID) } }
+        if audioReady {
+            if pendingStart == nil { player.play(); startAvailableMedia() }
+            if let item = player.currentItem { watchForVideo(on: item, token: sessionID) }
+        }
         else if preparationTask == nil { preparePlayback() }
         updateNowPlaying()
     }
@@ -417,10 +529,20 @@ struct PlaybackAlternative {
         reportProgress()
         cancelPending(); clearItemObservers(); stopEngine(); player.replaceCurrentItem(with: nil)
         channel = nil; currentURL = nil; isPlaying = false; isLoading = false; hasVideoFrame = false; wantsPlayback = false; audioReady = false; errorMessage = nil
-        alternatives = []; playbackNotice = nil; videoUnavailable = false; isLive = true; pendingStart = nil; reachedEnd = false
+        resolveAddress = nil; playbackNotice = nil; videoUnavailable = false; isLive = true; pendingStart = nil; reachedEnd = false
         if !secondary { MPNowPlayingInfoCenter.default().nowPlayingInfo = nil }
     }
-    private func cancelPending() { sessionID = UUID(); startTimeout?.cancel(); startTimeout = nil; retryTask?.cancel(); retryTask = nil; preparationTask?.cancel(); preparationTask = nil; stallTask?.cancel(); stallTask = nil; videoTask?.cancel(); videoTask = nil }
+    private func cancelWatchdogs() {
+        startTimeout?.cancel(); startTimeout = nil
+        stallTask?.cancel(); stallTask = nil
+        videoTask?.cancel(); videoTask = nil
+    }
+    private func cancelPending() {
+        sessionID = UUID()
+        retryTask?.cancel(); retryTask = nil
+        preparationTask?.cancel(); preparationTask = nil
+        cancelWatchdogs()
+    }
     private func clearItemObservers() {
         videoTask?.cancel(); videoTask = nil
         itemObservation = nil

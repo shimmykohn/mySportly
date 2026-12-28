@@ -1,6 +1,7 @@
 import Foundation
 import Observation
 import SwiftUI
+import UIKit
 import os
 
 enum AppTab: String, CaseIterable, Codable, Hashable { case home = "Home", myStuff = "My Stuff", watch = "Watch", search = "Search" }
@@ -11,7 +12,12 @@ enum HomeDestination: Hashable {
     case game(String)
 }
 struct ChannelGroup: Codable, Identifiable, Hashable { var id = UUID(); var name: String; var channelIDs: [String] }
-struct AppNotice: Identifiable { let id = UUID(); var title: String; var message: String }
+struct AppNotice: Identifiable {
+    let id = UUID()
+    var title: String
+    var message: String
+    var suggestedPlayer: ExternalPlayer?
+}
 
 @MainActor @Observable final class AppStore {
     #if DEBUG
@@ -41,12 +47,27 @@ struct AppNotice: Identifiable { let id = UUID(); var title: String; var message
     let sportsData = SportsDataStore()
     private(set) var gameLinks: [String: [SportsFeedLink]] = [:]
     /// Home's games; restored from the launch snapshot, replaced by guide matching.
-    private(set) var homeSports = HomeSportsData()
+    private(set) var homeSports = HomeSportsData() { didSet { cachedHome = nil } }
+    @ObservationIgnored private var cachedHome: (key: HomeKey, value: HomeContent, onNow: [HomeChannel])?
+    private struct HomeKey: Equatable {
+        let clock: Date
+        let query: Int
+        let catalog: Int
+        let preferences: Int
+        let follows: Int
+        let teams: Int
+        let catalogReady: Bool
+        let sports: Int
+    }
     private(set) var matchedSportsPrograms = Set<String>()
     private(set) var sportsLinkRevision = 0
     private(set) var matchingGames = false
     private(set) var activeSportsGameID: String?
+    @ObservationIgnored private var rememberGameFeed = false
+    @ObservationIgnored var pendingEpisode: Task<Void, Never>?
     @ObservationIgnored private var sportsMatchTask: Task<Void, Never>?
+    @ObservationIgnored private var lastMatch: (catalog: UUID, sports: Int, date: Date)?
+    @ObservationIgnored private var matchingID = UUID()
     let cache = CatalogCache()
     private(set) var launchTimeline = LaunchTimeline()
     @ObservationIgnored private let launchSignposter = OSSignposter(subsystem: "app.iska.mysportly", category: "Launch")
@@ -60,13 +81,17 @@ struct AppNotice: Identifiable { let id = UUID(); var title: String; var message
     private(set) var sourceChannelCounts: [UUID: Int] = [:]
     private(set) var queryIndex: CatalogQueryIndex?
     private(set) var queryRevision = 0
+    private(set) var guideRevision = 0
     private(set) var directory: ChannelDirectory?
     private(set) var preparingCatalog = false
     @ObservationIgnored private var requestedPersonalRevision = -1
+    @ObservationIgnored private var requestedFavoriteRevision = -1
+    @ObservationIgnored private var favoriteTask: Task<Void, Never>?
     @ObservationIgnored private var preparationID = UUID()
     @ObservationIgnored private var queryIndexTask: Task<Void, Never>?
     @ObservationIgnored private var launchSnapshotTask: Task<Void, Never>?
     @ObservationIgnored private var preparedStages: PreparedStages?
+    @ObservationIgnored private var reusableLineup: PreparedCatalog.Lineup?
     @ObservationIgnored private var stagesSaveTask: Task<Void, Never>?
     @ObservationIgnored private let catalogLifetime = CatalogSnapshotLifetime()
     @ObservationIgnored private var sportsLibraryRevision = -1
@@ -101,8 +126,26 @@ struct AppNotice: Identifiable { let id = UUID(); var title: String; var message
     @ObservationIgnored private var organizationRevision = -1
     @ObservationIgnored private var organizationUsesCachedAI = true
     private var importTask: Task<Bool, Never>?
+    /// Keeps imports, AI runs and movie loads going for a little while after
+    /// the user leaves the app; see `BackgroundTime`.
+    let backgroundTime = BackgroundTime()
+    /// Imports keep a `PendingImport` so they start again after a pause or a
+    /// relaunch. Off for in-memory stores (tests and the demo profile).
+    private let resumesImports: Bool
+    /// iOS ended the running import's background time.
+    @ObservationIgnored private var importPaused = false
+    /// The app left the screen while the running import was working.
+    @ObservationIgnored private var importLeftScreen = false
+    /// The user (or a removed source) cancelled the running import.
+    @ObservationIgnored private var importCancelled = false
+    /// The last import was paused, to be resumed rather than reported.
+    @ObservationIgnored private(set) var lastImportPaused = false
+    /// The movie catalog was loading when the app left the screen.
+    @ObservationIgnored var vodLeftScreen = false
     /// Feed merges, detected games and clean names (see `AIJobs.swift`).
-    var aiResults = AIResults()
+    var aiResults = AIResults() { didSet { aiResultsRevision += 1 } }
+    private(set) var aiResultsRevision = 0
+    var reviewsFullCatalog: Bool { personal.value("preferences.aiFullCatalog", default: false) }
     /// What the AI jobs are doing right now, for Settings → OpenAI. Nil when idle.
     var aiActivity: String?
     /// How far the current AI step is, 0...1, for Home's progress pill.
@@ -110,6 +153,19 @@ struct AppNotice: Identifiable { let id = UUID(); var title: String; var message
     /// What the last AI run changed, shown briefly on Home.
     var aiSummary: String?
     @ObservationIgnored var aiJobsTask: Task<Void, Never>?
+    /// True while a run is going (including its quiet first look at the catalog).
+    var aiRunning = false
+    /// What the last run started with (`aiInputs`); a rebuild only starts
+    /// another run when this changes. See `AIJobs.swift`.
+    @ObservationIgnored var aiCoveredInputs: Int?
+    @ObservationIgnored var aiLastRunStarted: Date?
+    /// Asked for while a run was going; starts when it ends.
+    @ObservationIgnored var aiRunAgain = false
+    /// iOS stopped the run in the background; it resumes on return.
+    @ObservationIgnored var aiPaused = false
+    @ObservationIgnored var aiLeftScreen = false
+    /// Runs in a row that picked up where the last stopped.
+    @ObservationIgnored var aiContinuations = 0
     @ObservationIgnored private var displayNames: [String: String] = [:]
     @ObservationIgnored private var derivedVariants: [String: [String]] = [:]
     private var importRequiresExistingSource = false
@@ -126,13 +182,29 @@ struct AppNotice: Identifiable { let id = UUID(); var title: String; var message
     init(inMemory: Bool = false, registerBackground: Bool = false) {
         let created = ContinuousClock.now, createdWall = Date()
         personal = PersonalStore(inMemory: inMemory)
+        resumesImports = !inMemory
         let processStart = LaunchTimeline.processStartDate().map { LaunchTimeline.instant(for: $0, now: created, wallNow: createdWall) } ?? created
         launchTimeline.mark(.processStart, at: processStart)
         launchTimeline.mark(.storeCreated, at: created)
         playback.quality = StreamQuality(rawValue: personal.value("preferences.streamQuality", default: "Auto")) ?? .automatic
-        playback.onFailure = { [weak self] in self?.offerAlternate() }
+        secondPlayback.quality = playback.quality
+        playback.onStarted = { [weak self] channel in self?.playbackStarted(channel) }
+        playback.onVideoStarted = { [weak self] channel in
+            guard let self, self.rememberGameFeed, let gameID = self.activeSportsGameID else { return }
+            // A feed with sound but no picture must not replace a working choice.
+            Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(400))
+                guard let self, self.activeSportsGameID == gameID, self.playback.channel?.id == channel.id,
+                      self.rememberGameFeed, self.playback.errorMessage == nil else { return }
+                self.rememberGameFeed = false
+                do { try self.personal.set("sports.feed.\(gameID)", channel.id) }
+                catch { self.inform("Changes weren’t saved", error.localizedDescription) }
+            }
+        }
         playback.onProgress = { [weak self] position, duration, final in self?.vodProgressed(position, duration, final: final) }
+        openAI.onKeyChanged = { [weak self] in self?.resetAIRun() }
         sportsData.onUpdate = { [weak self] in self?.matchSportsGames() }
+        backgroundTime.onExpiration = { [weak self] in self?.backgroundTimeExpired() }
         if !inMemory && registerBackground {
             backgroundRefresh.register(store: self)
             #if DEBUG
@@ -141,10 +213,26 @@ struct AppNotice: Identifiable { let id = UUID(); var title: String; var message
         }
     }
 
-    var sources: [TVSource] { demo ? [SampleCatalog.source] : personal.keys(prefix: "source.").compactMap { personal.value($0, default: Optional<TVSource>.none) }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending } }
+    @ObservationIgnored private var sourceCache: (revision: Int, sources: [TVSource]) = (-1, [])
+    @ObservationIgnored private var historyCache: (revision: Int, ids: [String]) = (-1, [])
+    var sources: [TVSource] {
+        if demo { return [SampleCatalog.source] }
+        let revision = personal.sourceRevision
+        if sourceCache.revision != revision {
+            let list: [TVSource] = personal.keys(prefix: "source.").compactMap { personal.value($0, default: Optional<TVSource>.none) }
+            sourceCache = (revision, list.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending })
+        }
+        return sourceCache.sources
+    }
     var groups: [ChannelGroup] { personal.keys(prefix: "group.").compactMap { personal.value($0, default: Optional<ChannelGroup>.none) }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending } }
     var recent: [Channel] {
-        personal.keys(prefix: "history.").map { ($0, personal.value($0, default: Date.distantPast)) }.sorted { $0.1 > $1.1 }.prefix(12).compactMap { channelIndex[String($0.0.dropFirst(8))] }.filter { !flag($0, "hidden") }
+        let revision = personal.historyRevision
+        if historyCache.revision != revision {
+            let ids = personal.keys(prefix: "history.").map { ($0, personal.value($0, default: Date.distantPast)) }
+                .sorted { $0.1 > $1.1 }.prefix(12).map { String($0.0.dropFirst("history.".count)) }
+            historyCache = (revision, ids)
+        }
+        return historyCache.ids.compactMap { channelIndex[$0] }.filter { !flag($0, "hidden") }
     }
     var languages: [String] { personal.value("preferences.languages", default: LocalePreferences.suggestedLanguages) }
     var regions: [String] { personal.value("preferences.regions", default: [Locale.current.region?.identifier ?? "US"]) }
@@ -161,7 +249,7 @@ struct AppNotice: Identifiable { let id = UUID(); var title: String; var message
     var teams: [String] { sportsLibrary.filter { $0.kind == .team }.map(\.name) }
     var leagues: [String] { sportsLibrary.filter { $0.kind == .league }.map(\.name) }
     private var explicitSportsLibrary: [SportsLibraryItem] {
-        let revision = personal.revision
+        let revision = personal.sportsRevision
         if sportsLibraryRevision == revision { return savedSports }
         var items: [String: SportsLibraryItem] = [:]
         // Legacy preferences.teams/leagues lists became explicit entries in
@@ -176,7 +264,7 @@ struct AppNotice: Identifiable { let id = UUID(); var title: String; var message
         return savedSports
     }
     var sportsMembership: SportsLibraryMembership {
-        let revision = personal.revision, metadata = sportsData.metadataRevision
+        let revision = personal.sportsRevision, metadata = sportsData.metadataRevision
         if sportsMembershipRevision != revision || sportsMembershipMetadataRevision != metadata {
             cachedSportsMembership = SportsLibraryMembership(saved: explicitSportsLibrary, choices: sportsData.index.choices)
             sportsMembershipRevision = revision; sportsMembershipMetadataRevision = metadata
@@ -226,6 +314,11 @@ struct AppNotice: Identifiable { let id = UUID(); var title: String; var message
             print("[Launch] seeded synthetic catalog")
         }
         #endif
+        Task {
+            await openAI.refresh()
+            if catalogReady { runAIJobsIfInputsChanged() }
+        }
+        Task { await tmdb.refresh() }
         Task { await sportsData.load(); refreshSchedules() }
         // First frame: the small launch snapshot. The full catalog, cloud
         // status and network work all follow once Home is interactive.
@@ -241,7 +334,7 @@ struct AppNotice: Identifiable { let id = UUID(); var title: String; var message
             showFirstFrame()
         }
         let catalogLoad = launchSignposter.beginInterval("catalogLoad")
-        do { catalog = try await cache.load(); catalog.pruneGuide(now: .now) }
+        do { catalog = try await cache.loadCurrent() }
         catch { inform("Saved catalog unavailable", "Your personal choices are safe. Refresh your sources to restore the local catalog.") }
         launchSignposter.endInterval("catalogLoad", catalogLoad)
         launchTimeline.mark(.catalogDecoded)
@@ -253,6 +346,8 @@ struct AppNotice: Identifiable { let id = UUID(); var title: String; var message
         await waitForCatalog()
         launchSignposter.endInterval("prepare", prepare)
         catalogReady = true
+        // iCloud may have finished while the first directory was being built.
+        rebuild()
         showFirstFrame()
         let restoreState = launchSignposter.beginInterval("restoreState")
         let revision = personal.revision
@@ -260,7 +355,8 @@ struct AppNotice: Identifiable { let id = UUID(); var title: String; var message
         if personal.revision != revision { rebuild() }
         launchSignposter.endInterval("restoreState", restoreState)
         runFollowMigration()
-        organizeInBackground()
+        runAIJobsIfInputsChanged()
+        await resumeInterruptedImport()
         await restoreMissingSources()
         routingReady = true
         AppRouteInbox.consume(using: self)
@@ -296,17 +392,32 @@ struct AppNotice: Identifiable { let id = UUID(); var title: String; var message
     }
 
     var homeContent: HomeContent {
-        var counts: [String: Int] = [:]
-        for gameID in homeSports.links.keys {
-            counts[gameID] = feeds(for: gameID).count
+        // Home needs counts, not a sort by quality and name for every game in the guide.
+        let key = HomeKey(clock: clock, query: queryRevision, catalog: personal.catalogRevision,
+                          preferences: personal.preferenceRevision, follows: personal.sportsRevision,
+                          teams: sportsData.metadataRevision, catalogReady: catalogReady, sports: sportsLinkRevision)
+        // Keep observing the snapshot itself on a cache hit during startup.
+        let data = homeSports
+        if let cachedHome, cachedHome.key == key { return cachedHome.value }
+        let follows = homeFollows, scope = catalogReady ? audience : nil
+        let sports = data.relevant(to: follows, at: clock)
+        let counts = sports.links.mapValues { links in
+            links.count { visibleFeed($0, scope: scope) != nil }
         }
-        return HomeContent.build(sports: homeSports, follows: homeFollows, feedCounts: counts,
-                                 favorites: favorites.map { HomeChannel(channelID: $0.id, program: now(on: $0)) }, at: clock)
+        let content = HomeContent.build(sports: sports, follows: follows, feedCounts: counts,
+                                        favorites: favorites.map { HomeChannel(channelID: $0.id, program: now(on: $0)) }, at: clock)
+        cachedHome = (key, content, makeOnNow())
+        return content
     }
 
     /// Home's On Now shelf: live programs from the head of the lineup, beyond
     /// the favorites Your Channels already shows. Bounded so Home stays cheap.
     var homeOnNow: [HomeChannel] {
+        _ = homeContent
+        return cachedHome?.onNow ?? []
+    }
+
+    private func makeOnNow() -> [HomeChannel] {
         var seen = Set(favorites.map(\.id)), programs = Set<String>(), result: [HomeChannel] = []
         for channel in lineup.prefix(100) where result.count < 12 && seen.insert(channel.id).inserted {
             guard let program = now(on: channel), !ListingAvailability.isPlaceholderProgram(program.title),
@@ -396,48 +507,67 @@ struct AppNotice: Identifiable { let id = UUID(); var title: String; var message
 
     // UI mutations only enqueue work. The immutable snapshot is built away from
     // the main actor and published together, so no view sees half an index.
-    func rebuild(force: Bool = false) {
+    func rebuild(force: Bool = false, guideOnly: Bool = false) {
         let active = Set(sources.map(\.id))
         if importRequiresExistingSource, let importingSource, !active.contains(importingSource) { cancelImport() }
         if let source = secondPlayback.channel?.sourceID, !active.contains(source) { stopSecond() }
         if let source = playback.channel?.sourceID, !active.contains(source) { stopPlayback() }
-        guard force || requestedPersonalRevision != personal.catalogRevision else { return }
+        guard force || requestedPersonalRevision != personal.catalogRevision else {
+            refreshFavoritesIfNeeded()
+            return
+        }
+        let reuse = guideOnly && !preparingCatalog && requestedPersonalRevision == personal.catalogRevision ? reusableLineup : nil
+        let oldVariants = reuse == nil ? [:] : derivedVariants
+        reusableLineup = nil
         requestedPersonalRevision = personal.catalogRevision
+        requestedFavoriteRevision = personal.favoriteRevision
+        favoriteTask?.cancel()
         queryIndexTask?.cancel()
         organizationPreparation?.cancel()
         organizationRevision = -1
         let id = UUID(); preparationID = id
+        sportsMatchTask?.cancel()
+        lastMatch = nil
         preparingCatalog = true
         let channels = catalog.channels, programs = catalog.programs, overrides = personal.snapshotValues(), guideChannels = catalog.guideChannels, stages = preparedStages
-        let mergedPairs = aiResults.mergedPairs
+        let answers = aiResults
         queryIndexTask = Task { [weak self] in
             do {
-                let (prepared, groups) = try await catalogWork {
+                let (prepared, derived) = try await catalogWork {
+                    if let reuse {
+                        return (try PreparedCatalog(refreshingGuideFor: reuse, programs: programs, overrides: overrides,
+                                                    guideChannels: guideChannels, stages: stages), oldVariants)
+                    }
                     // Duplicate feeds: exact local groups plus confirmed AI pairs.
                     // The user's own overrides (a manual split) win.
                     let present = Set(channels.lazy.filter { active.contains($0.sourceID) }.map(\.id))
-                    let groups = FeedMerging.groups(strict: FeedMerging.strictGroups(channels.filter { active.contains($0.sourceID) }), pairs: mergedPairs, present: present)
-                    let merged = AIResults.variantOverrides(groups).merging(overrides) { _, personal in personal }
-                    return (try PreparedCatalog(channels: channels, programs: programs, activeSources: active, overrides: merged, guideChannels: guideChannels, stages: stages), groups)
+                    let groups = FeedMerging.groups(strict: FeedMerging.strictGroups(channels.filter { active.contains($0.sourceID) }), pairs: answers.mergedPairs, present: present)
+                    try Task.checkCancellation()
+                    var derived: [String: [String]] = [:]
+                    for group in groups { for member in group { derived[member] = group } }
+                    return (try PreparedCatalog(channels: channels, programs: programs, activeSources: active, overrides: overrides,
+                                                guideChannels: guideChannels, stages: stages, derivedVariants: derived), derived)
                 }
                 guard !Task.isCancelled, let self, self.preparationID == id else { return }
-                var derived: [String: [String]] = [:]
-                for group in groups { for member in group { derived[member] = group } }
-                self.derivedVariants = derived
+                self.reusableLineup = prepared.lineup
+                if reuse == nil {
+                    self.derivedVariants = derived
+                    self.channels = prepared.directory.channels
+                    self.channelIndex = prepared.channelsByID
+                    self.lineup = prepared.directory.lineup
+                    self.categories = prepared.directory.visibleCategories
+                    self.sourceChannelCounts = prepared.directory.sourceCounts
+                    self.playbackAlternatives = prepared.playbackAlternatives
+                }
                 self.directory = prepared.directory
-                self.channels = prepared.directory.channels
-                self.channelIndex = prepared.channelsByID
-                self.lineup = prepared.directory.lineup
                 self.favorites = prepared.directory.favorites
-                self.categories = prepared.directory.visibleCategories
-                self.sourceChannelCounts = prepared.directory.sourceCounts
                 self.guideIndex = prepared.guide
                 self.sourceGuideIDs = prepared.guideIDs
                 self.guideMatches = prepared.guideMappings.matches
-                self.playbackAlternatives = prepared.playbackAlternatives
                 self.queryIndex = prepared.query
-                self.queryRevision += 1
+                self.queryRevision += 1; self.guideRevision += 1
                 self.preparingCatalog = false
+                self.refreshFavoritesIfNeeded()
                 if self.launchTimeline.milliseconds(to: .catalogPrepared) == nil {
                     self.launchTimeline.mark(.catalogPrepared)
                     #if DEBUG
@@ -447,12 +577,33 @@ struct AppNotice: Identifiable { let id = UUID(); var title: String; var message
                 self.matchSportsGames()
                 self.saveLaunchSnapshot()
                 if let fresh = prepared.freshStages { self.savePreparedStages(fresh) }
-                self.organizeInBackground()
+                self.runAIJobsIfInputsChanged()
                 await self.catalogLifetime.retain(prepared, revision: self.queryRevision)
             } catch {
                 guard let self, self.preparationID == id else { return }
                 self.preparingCatalog = false
             }
+        }
+    }
+
+    /// A tap on a heart only changes ranking and membership. If the lineup is
+    /// still building, apply the latest favorites as soon as it is published.
+    private func refreshFavoritesIfNeeded() {
+        guard !preparingCatalog, let directory, let query = queryIndex,
+              requestedFavoriteRevision != personal.favoriteRevision else { return }
+        let revision = personal.favoriteRevision, overrides = personal.snapshotValues()
+        requestedFavoriteRevision = revision
+        favoriteTask?.cancel()
+        favoriteTask = Task { [weak self] in
+            guard let (updated, search) = try? await catalogWork({
+                let ids = PersonalLedger.favoriteIDs(in: overrides)
+                return (directory.withFavorites(ids), query.withFavorites(ids))
+            }), !Task.isCancelled, let self, self.personal.favoriteRevision == revision else { return }
+            self.directory = updated
+            self.favorites = updated.favorites
+            self.queryIndex = search
+            self.queryRevision += 1
+            self.saveLaunchSnapshot()
         }
     }
 
@@ -463,24 +614,36 @@ struct AppNotice: Identifiable { let id = UUID(); var title: String; var message
         launchSnapshotTask?.cancel()
         let cache = cache
         guard !sources.isEmpty else { launchSnapshotTask = Task { await cache.removeLaunchSnapshot() }; return }
-        let recentIDs = personal.keys(prefix: "history.").map { ($0, personal.value($0, default: Date.distantPast)) }
-            .sorted { $0.1 > $1.1 }.prefix(12).map { String($0.0.dropFirst("history.".count)) }
-        var manual: [String: String] = [:]
-        for key in personal.keys(prefix: "channel.") where key.hasSuffix(".guideID") {
-            if let id: String = personal.value(key, default: Optional<String>.none) { manual[String(key.dropFirst("channel.".count).dropLast(".guideID".count))] = id }
-        }
-        var sports = homeSports.relevant(to: homeFollows, at: .now)
-        sports.links = Dictionary(uniqueKeysWithValues: sports.games.map { game in
-            let accepted = Set(feeds(for: game.id).map(\.id))
-            return (game.id, (gameLinks[game.id] ?? []).filter { accepted.contains($0.channelID) })
-        }.filter { !$0.1.isEmpty })
+        let overrides = personal.snapshotValues(), follows = homeFollows, home = homeSports
+        let scope = audience, directory = directory
         let favorites = favorites, lineup = lineup, channels = channelIndex, guide = guideIndex, matches = guideMatches
         launchSnapshotTask = Task {
             try? await Task.sleep(for: .seconds(2))
             guard !Task.isCancelled, let snapshot = try? await catalogWork({
-                LaunchSnapshot(favorites: favorites, recentIDs: recentIDs, lineup: lineup, channelsByID: channels, guide: guide,
-                               guideMatches: matches, manualGuideIDs: manual, sports: sports, now: .now)
-            }) else { return }
+                let decoder = JSONDecoder()
+                var history: [(String, Date)] = [], manual: [String: String] = [:]
+                for (key, value) in overrides {
+                    if key.hasPrefix("history."), let date = try? decoder.decode(Date.self, from: value) {
+                        history.append((String(key.dropFirst("history.".count)), date))
+                    } else if key.hasPrefix("channel."), key.hasSuffix(".guideID"), let id = try? decoder.decode(String.self, from: value) {
+                        manual[String(key.dropFirst("channel.".count).dropLast(".guideID".count))] = id
+                    }
+                }
+                let recentIDs = history.sorted { $0.1 > $1.1 }.prefix(12).map(\.0)
+                var sports = home.relevant(to: follows, at: .now)
+                sports.links = sports.links.compactMapValues { links in
+                    let accepted = links.filter { link in
+                        guard let channel = channels[link.channelID] else { return false }
+                        if let data = overrides["channel.\(link.channelID).hidden"], (try? decoder.decode(Bool.self, from: data)) == true { return false }
+                        let metadata = directory?.metadata[channel.id]
+                        return scope.includes(language: metadata?.language ?? channel.language, region: metadata?.region ?? channel.region)
+                    }
+                    return accepted.isEmpty ? nil : accepted
+                }
+                try Task.checkCancellation()
+                return LaunchSnapshot(favorites: favorites, recentIDs: recentIDs, lineup: lineup, channelsByID: channels, guide: guide,
+                                      guideMatches: matches, manualGuideIDs: manual, sports: sports, now: .now)
+            }, priority: .utility), !Task.isCancelled else { return }
             try? await cache.saveLaunchSnapshot(snapshot)
         }
     }
@@ -503,7 +666,9 @@ struct AppNotice: Identifiable { let id = UUID(); var title: String; var message
         repeat {
             let id = preparationID
             await queryIndexTask?.value
-            if id == preparationID { return }
+            let revision = requestedFavoriteRevision
+            await favoriteTask?.value
+            if id == preparationID, revision == requestedFavoriteRevision { return }
         } while !Task.isCancelled
     }
 
@@ -514,14 +679,15 @@ struct AppNotice: Identifiable { let id = UUID(); var title: String; var message
     }
     /// The provider name tidied by local rules or the AI job, memoized.
     func displayName(_ raw: String) -> String {
-        // Reading `aiResults` first keeps views observing it, so new names show.
-        let results = aiResults
+        // Usage counters and movie answers don't require refreshing channel rows.
+        _ = displayNameRevision
         if let cached = displayNames[raw] { return cached }
-        let value = results.displayName(raw)
+        let value = aiResults.displayName(raw)
         displayNames[raw] = value
         return value
     }
-    func resetDisplayNames() { displayNames = [:] }
+    private(set) var displayNameRevision = 0
+    func resetDisplayNames() { displayNames = [:]; displayNameRevision += 1 }
     func flag(_ channel: Channel, _ field: String) -> Bool { personal.value(key(channel, field), default: false) }
     func language(_ channel: Channel) -> String { personal.value(key(channel, "language"), default: directory?.metadata[channel.id]?.language ?? channel.language) }
     func region(_ channel: Channel) -> String { personal.value(key(channel, "region"), default: directory?.metadata[channel.id]?.region ?? channel.region) }
@@ -529,6 +695,10 @@ struct AppNotice: Identifiable { let id = UUID(); var title: String; var message
     func set<T: Encodable>(_ key: String, _ value: T) {
         do {
             try personal.write([key: try JSONEncoder().encode(value)]); rebuild()
+            if ["preferences.languages", "preferences.regions", "preferences.includeUnknownLanguage",
+                "preferences.organizationPaths", "preferences.vodLanguage", "preferences.aiFullCatalog"].contains(key) {
+                restartAIForPreferences()
+            }
         } catch { inform("Changes weren’t saved", error.localizedDescription) }
     }
     func remove(_ key: String) { do { try personal.remove(key); rebuild() } catch { inform("Changes weren’t saved", error.localizedDescription) } }
@@ -566,8 +736,18 @@ struct AppNotice: Identifiable { let id = UUID(); var title: String; var message
         guard offset != 0 else { return programs }
         return programs.map { var item = $0; item.start += Double(offset) * 60; item.end += Double(offset) * 60; return item }
     }
-    func now(on channel: Channel, at date: Date? = nil) -> GuideProgram? { programs(for: channel).first { $0.isLive(at: date ?? clock) } }
-    func next(on channel: Channel, at date: Date? = nil) -> GuideProgram? { programs(for: channel).first { $0.start > (date ?? clock) } }
+    /// A single row only needs one listing. Shift the lookup date instead of
+    /// copying and shifting a whole week of programs while the user scrolls.
+    private func listing(_ channel: Channel, at date: Date, next: Bool) -> GuideProgram? {
+        let guide = guideIndex[channel.sourceID.uuidString + "|" + guideID(for: channel)] ?? []
+        let minutes: Int = personal.value(key(channel, "guideOffset"), default: 0)
+        let offset = Double(minutes) * 60, time = date - offset
+        guard var item = guide.first(where: { next ? $0.start > time : $0.isLive(at: time) }) else { return nil }
+        if minutes != 0 { item.start += offset; item.end += offset }
+        return item
+    }
+    func now(on channel: Channel, at date: Date? = nil) -> GuideProgram? { listing(channel, at: date ?? clock, next: false) }
+    func next(on channel: Channel, at date: Date? = nil) -> GuideProgram? { listing(channel, at: date ?? clock, next: true) }
     func guideIDs(for sourceID: UUID) -> [String] { sourceGuideIDs[sourceID] ?? [] }
     func guideID(for channel: Channel) -> String { personal.value(key(channel, "guideID"), default: automaticGuideID(for: channel)) }
     func automaticGuideID(for channel: Channel) -> String { guideMatches[channel.id]?.guideID ?? channel.guideID }
@@ -586,7 +766,10 @@ struct AppNotice: Identifiable { let id = UUID(); var title: String; var message
             watched: usesHistory ? Set(personal.keys(prefix: "history.").map { String($0.dropFirst(8)) }) : [])
     }
 
-    func connect(_ source: TVSource, secrets: SourceSecrets, playlist: String? = nil, persistConfiguration: Bool = true, kind: SourceRefreshKind = .playlist, quiet: Bool = false) {
+    /// Imports a source. If iOS pauses it in the background, or the app is
+    /// closed before it ends, it starts again by itself (`PendingImport`);
+    /// `attempt` counts those starts.
+    func connect(_ source: TVSource, secrets: SourceSecrets, playlist: String? = nil, persistConfiguration: Bool = true, kind: SourceRefreshKind = .playlist, quiet: Bool = false, attempt: Int = 1) {
         guard importTask == nil else { return }
         if !persistConfiguration {
             UserDefaults.standard.set(Date.now, forKey: attemptKey(source, kind))
@@ -598,14 +781,28 @@ struct AppNotice: Identifiable { let id = UUID(); var title: String; var message
         refreshingSource = !persistConfiguration
         let progress = SourceImportProgress(sourceName: source.name)
         importingSource = source.id; importProgress = progress
+        if resumesImports {
+            PendingImport(source: source, secrets: persistConfiguration ? secrets : nil, existing: importRequiresExistingSource, kind: kind,
+                          persistConfiguration: persistConfiguration, quiet: quiet, attempt: attempt).save()
+        }
+        importPaused = false; importCancelled = false; lastImportPaused = false
+        importLeftScreen = UIApplication.shared.applicationState == .background
+        backgroundTime.begin("import")
         let (updates, continuation) = AsyncStream<ImportUpdate>.makeStream(bufferingPolicy: .bufferingNewest(1))
         importTask = Task { () -> Bool in
             let observeProgress = Task { for await update in updates { progress.receive(update) } }
+            var paused = false
             defer {
                 continuation.finish(); observeProgress.cancel()
                 importTask = nil; importingSource = nil; importProgress = nil; importRequiresExistingSource = false; refreshingSource = false
+                lastImportPaused = paused
+                backgroundTime.end("import")
+                // Already back on screen: pick up where it stopped.
+                if paused, UIApplication.shared.applicationState == .active { Task { await self.resumeInterruptedImport() } }
             }
             do {
+                // A picked playlist is kept first, so a resumed import can read it again.
+                if let playlist { try await cache.savePlaylist(playlist, sourceID: source.id) }
                 let sourcePlaylist = secrets.isFile && playlist == nil ? try await cache.playlist(source.id) : playlist
                 let result: ProviderImport
                 if kind == .guide {
@@ -616,11 +813,11 @@ struct AppNotice: Identifiable { let id = UUID(); var title: String; var message
                 }
                 try Task.checkCancellation()
                 progress.beginSaving(result)
-                personal.reload()
+                await personal.reloadInBackground()
+                try Task.checkCancellation()
                 guard ImportPolicy.canCommit(expectedVersion: expectedVersion, currentVersion: personal.version(sourceKey)) else { throw CancellationError() }
                 var updated = source; updated.refreshedAt = .now
                 if let limit = result.connectionLimit, limit > 0 { updated.connectionLimit = limit }
-                if let playlist { try await cache.savePlaylist(playlist, sourceID: source.id) }
                 let previous = demo ? ((try? await cache.load()) ?? CatalogSnapshot()) : catalog
                 let next = try await catalogWork {
                     try Task.checkCancellation()
@@ -636,7 +833,8 @@ struct AppNotice: Identifiable { let id = UUID(); var title: String; var message
                 }
                 try await cache.save(next)
                 try Task.checkCancellation()
-                personal.reload()
+                await personal.reloadInBackground()
+                try Task.checkCancellation()
                 guard ImportPolicy.canCommit(expectedVersion: expectedVersion, currentVersion: personal.version(sourceKey)) else { throw CancellationError() }
                 // A catalog refresh never writes a new cloud source event. A removal on another
                 // device must remain authoritative even when its tombstone has not arrived yet.
@@ -644,19 +842,76 @@ struct AppNotice: Identifiable { let id = UUID(); var title: String; var message
                     try KeychainStore.save(secrets, sourceID: source.id, sync: personal.cloudRequested)
                     try personal.set(sourceKey, updated)
                 }
-                demo = false; catalog = next; rebuild(force: true)
+                demo = false; catalog = next
+                // Saved: from here a pause or a closed app loses nothing, so the
+                // rest finishes rather than being cancelled.
+                if resumesImports { PendingImport.clear() }
+                if !personal.value("setup.complete", default: false) { try? personal.set("setup.complete", true) }
+                rebuild(force: true, guideOnly: kind == .guide && !persistConfiguration)
                 await waitForCatalog()
-                try Task.checkCancellation()
                 if let warning = result.guideWarning { refreshMessage = warning; if !quiet { inform("Guide refresh", warning) } }
                 showSetup = false
-                if !personal.value("setup.complete", default: false) { try personal.set("setup.complete", true) }
                 return result.guideWarning == nil
-            } catch is CancellationError { }
-            catch { if !Task.isCancelled { refreshMessage = safeError(error); if !quiet { inform("Couldn’t connect", safeError(error)) } } }
+            } catch {
+                // Stopped by iOS in the background, or a connection the trip away
+                // dropped: try again on return, a few times at most.
+                let interrupted = !importCancelled && (importPaused || (importLeftScreen && Self.isTransient(error)))
+                if interrupted, resumesImports, attempt < PendingImport.maxAttempts { paused = true; return false }
+                if interrupted {
+                    refreshMessage = "\(source.name) couldn’t finish updating in the background."
+                    if !quiet { inform("Import didn’t finish", "\(source.name) kept stopping while mySportly was in the background. Keep the app open and try again.") }
+                } else if !(error is CancellationError), !Task.isCancelled {
+                    refreshMessage = safeError(error); if !quiet { inform("Couldn’t connect", safeError(error)) }
+                }
+                if resumesImports { PendingImport.clear() }
+                // A new source that never finished leaves no playlist behind.
+                if playlist != nil, !personal.has(sourceKey) { try? await cache.removePlaylist(source.id) }
+            }
             return false
         }
     }
-    func cancelImport() { importTask?.cancel() }
+    func cancelImport() { importCancelled = importTask != nil; importPaused = false; importTask?.cancel() }
+
+    /// Starts again the import iOS paused in the background, or the one still
+    /// running when the app was closed.
+    func resumeInterruptedImport() async {
+        guard resumesImports, catalogReady, importTask == nil, let pending = PendingImport.load() else { return }
+        let saved = sources.contains { $0.id == pending.source.id }
+        // An edit or refresh of a source removed meanwhile isn't brought back.
+        guard saved || !pending.existing,
+              let secrets = pending.secrets ?? (try? KeychainStore.credentials(pending.source.id)) ?? nil else { PendingImport.clear(); return }
+        guard pending.attempt < PendingImport.maxAttempts else {
+            PendingImport.clear()
+            if !pending.quiet { inform("Import didn’t finish", "mySportly closed before \(pending.source.name) finished importing. Connect it again to try once more.") }
+            return
+        }
+        connect(pending.source, secrets: secrets, persistConfiguration: pending.persistConfiguration, kind: pending.kind, quiet: pending.quiet, attempt: pending.attempt + 1)
+        _ = await importTask?.value
+    }
+
+    /// The app left the screen: work that's running may be paused by iOS.
+    func enteredBackground() {
+        if importTask != nil { importLeftScreen = true }
+        if aiJobsTask != nil { aiLeftScreen = true }
+        if vod.refreshing || vod.state == .loading { vodLeftScreen = true }
+    }
+
+    /// iOS is about to suspend the app: stop cleanly so the work resumes on return.
+    private func backgroundTimeExpired() {
+        if importTask != nil { importPaused = true; importTask?.cancel() }
+        if aiJobsTask != nil { aiPaused = true; aiJobsTask?.cancel() }
+    }
+
+    /// Network failures that leaving the app causes, not ones to report.
+    nonisolated static func isTransient(_ error: Error) -> Bool {
+        if let error = error as? URLError {
+            return [.networkConnectionLost, .notConnectedToInternet, .timedOut, .dataNotAllowed,
+                    .backgroundSessionWasDisconnected, .cannotConnectToHost, .callIsActive].contains(error.code)
+        }
+        let error = error as NSError
+        // ECONNABORTED, ECONNRESET, ENOTCONN, ETIMEDOUT: a socket closed while suspended.
+        return error.domain == NSPOSIXErrorDomain && [53, 54, 57, 60].contains(error.code)
+    }
     func refresh(_ source: TVSource, kind: SourceRefreshKind = .playlist) {
         do {
             guard let secrets = try KeychainStore.credentials(source.id) else { inform("Connection details needed", "Open this source and enter its connection details. iCloud Keychain may still be syncing."); return }
@@ -668,9 +923,11 @@ struct AppNotice: Identifiable { let id = UUID(); var title: String; var message
         // Empty in-memory channels at that point do not mean a source is missing.
         guard catalogReady, !demo else { return }
         await waitForCatalog()
-        for source in sources where !channels.contains(where: { $0.sourceID == source.id }) && !attemptedRestores.contains(source.id) {
-            guard importTask == nil, (try? KeychainStore.credentials(source.id)) != nil else { continue }
-            attemptedRestores.insert(source.id); refresh(source)
+        for source in sources where sourceChannelCounts[source.id, default: 0] == 0 && !attemptedRestores.contains(source.id) {
+            guard importTask == nil, let secrets = try? await catalogWork({ try KeychainStore.credentials(source.id) }),
+                  !Task.isCancelled, importTask == nil, sources.contains(where: { $0.id == source.id }) else { continue }
+            attemptedRestores.insert(source.id)
+            connect(source, secrets: secrets, persistConfiguration: false)
             _ = await importTask?.value
         }
     }
@@ -678,10 +935,10 @@ struct AppNotice: Identifiable { let id = UUID(); var title: String; var message
         if importingSource == source.id { cancelImport(); _ = await importTask?.value }
         if secondPlayback.channel?.sourceID == source.id { stopSecond() }
         if playback.channel?.sourceID == source.id { stopPlayback() }
-        await vod.forget(source.id, cache: cache)
         do {
             try personal.remove("source.\(source.id)")
             rebuild()
+            await vod.forget(source.id, cache: cache)
             try KeychainStore.remove("source.\(source.id)")
             try KeychainStore.remove("source.\(source.id)", sync: true)
             catalog.channels.removeAll { $0.sourceID == source.id }; catalog.programs.removeAll { $0.sourceID == source.id }
@@ -695,41 +952,63 @@ struct AppNotice: Identifiable { let id = UUID(); var title: String; var message
         } catch { inform("Source removal", safeError(error)) }
     }
 
-    func play(_ channel: Channel, gameID: String? = nil, explicitFeed: Bool = false, source zoomSource: String? = nil) {
-        do {
-            let preferred: String = personal.value(key(channel, "preferredVariant"), default: channel.id)
-            let chosen = !explicitFeed ? (channelIndex[preferred] ?? channel) : channel
-            guard sources.contains(where: { $0.id == chosen.sourceID }) else { throw CatalogError.rejected }
-            let secrets = try KeychainStore.credentials(chosen.sourceID) ?? SourceSecrets()
-            let url = try provider.playbackURL(chosen, secrets: secrets)
-            let options = gameID.map { feeds(for: $0, playableOnly: true) } ?? variants(of: chosen)
-            let alternates = options.filter { $0.id != chosen.id && $0.sourceID == chosen.sourceID }.prefix(2).compactMap { alternate -> PlaybackAlternative? in
-                guard let url = try? provider.playbackURL(alternate, secrets: secrets) else { return nil }
-                return PlaybackAlternative(channel: alternate, url: url)
-            }
-            activeSportsGameID = gameID
-            playback.play(chosen, url: url, title: now(on: chosen)?.title, preferredLanguage: personal.value("preferences.audioLanguage", default: languages.first ?? "en"), alternates: alternates)
-            nowPlayingVOD = nil; vodUpNext = nil
-            if usesHistory { try personal.set("history.\(chosen.id)", Date.now) }
-            if !showPlayer { playerSourceID = zoomSource }
-            showPlayer = true
-        } catch { inform("Playback unavailable", safeError(error)) }
+    func play(_ channel: Channel, gameID: String? = nil, explicitFeed: Bool = false, source zoomSource: String? = nil,
+              rememberFeed: Bool = false) {
+        let preferred: String = personal.value(key(channel, "preferredVariant"), default: channel.id)
+        let chosen = !explicitFeed ? (channelIndex[preferred] ?? channel) : channel
+        guard sources.contains(where: { $0.id == chosen.sourceID }), !flag(chosen, "hidden") else {
+            inform("Playback unavailable", "This channel is no longer available in your lineup.")
+            return
+        }
+        pendingEpisode?.cancel()
+        if secondPlayback.channel?.id == chosen.id { stopSecond() }
+        activeSportsGameID = gameID
+        rememberGameFeed = rememberFeed
+        openLive(chosen, in: playback)
+        nowPlayingVOD = nil; vodUpNext = nil
+        if !showPlayer { playerSourceID = zoomSource }
+        showPlayer = true
     }
+
+    private func openLive(_ channel: Channel, in controller: PlaybackController) {
+        let audio = personal.value("preferences.audioLanguage", default: languages.first ?? "en")
+        let provider = provider
+        controller.play(channel, title: now(on: channel)?.title, preferredLanguage: audio) {
+            if let direct = channel.streamURL { return direct }
+            guard let secrets = try KeychainStore.credentials(channel.sourceID) else { throw CatalogError.rejected }
+            return try provider.playbackURL(channel, secrets: secrets)
+        }
+    }
+
+    /// Record only streams that started, after the opening animation. A failed
+    /// feed never displaces a working one in history or in the game's preference.
+    private func playbackStarted(_ channel: Channel) {
+        let started = Date.now
+        Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(400))
+            guard let self, self.playback.channel?.id == channel.id, self.playback.errorMessage == nil else { return }
+            if !self.playback.isLive {
+                if let item = self.nowPlayingVOD { self.persistVOD(item) }
+                return
+            }
+            guard self.usesHistory else { return }
+            do { try self.personal.set("history.\(channel.id)", started) }
+            catch { self.inform("Changes weren’t saved", error.localizedDescription) }
+        }
+    }
+
     // MARK: Two-up viewing
 
-    /// Opens a second stream under the first. Its sound starts off; the first keeps playing.
     func playSecond(_ channel: Channel, gameID: String? = nil) {
-        do {
-            let preferred: String = personal.value(key(channel, "preferredVariant"), default: channel.id)
-            let chosen = gameID == nil ? (channelIndex[preferred] ?? channel) : channel
-            guard chosen.id != playback.channel?.id else { inform("Already playing", "Choose a different game or channel."); return }
-            guard sources.contains(where: { $0.id == chosen.sourceID }) else { throw CatalogError.rejected }
-            let secrets = try KeychainStore.credentials(chosen.sourceID) ?? SourceSecrets()
-            let url = try provider.playbackURL(chosen, secrets: secrets)
-            secondGameID = gameID
-            secondPlayback.play(chosen, url: url, title: now(on: chosen)?.title, preferredLanguage: personal.value("preferences.audioLanguage", default: languages.first ?? "en"))
-            focusSound(onSecond: false)
-        } catch { inform("Playback unavailable", safeError(error)) }
+        guard playback.channel != nil, playback.isLive else { return }
+        guard channel.id != playback.channel?.id else { inform("Already playing", "Choose a different game or channel."); return }
+        guard sources.contains(where: { $0.id == channel.sourceID }), !flag(channel, "hidden") else {
+            inform("Playback unavailable", "This channel is no longer available in your lineup.")
+            return
+        }
+        secondGameID = gameID
+        openLive(channel, in: secondPlayback)
+        focusSound(onSecond: false)
     }
     func watchSecondGame(_ game: SportsGame) {
         let saved: String = personal.value("sports.feed.\(game.id)", default: "")
@@ -747,32 +1026,42 @@ struct AppNotice: Identifiable { let id = UUID(); var title: String; var message
         playback.setMuted(second); secondPlayback.setMuted(!second)
     }
     func stopSecond() { secondPlayback.stop(); secondGameID = nil; playback.setMuted(false) }
-    func stopPlayback() { stopSecond(); playback.stop(); nowPlayingVOD = nil; vodUpNext = nil }
+    func stopPlayback() {
+        pendingEpisode?.cancel()
+        stopSecond(); playback.stop()
+        activeSportsGameID = nil; rememberGameFeed = false
+        nowPlayingVOD = nil; vodUpNext = nil
+        showPlayer = false
+        if aiPaused && aiJobsTask == nil { runAIJobs() }
+    }
 
     // MARK: Movies and episodes
 
     /// Plays a movie or episode from `startAt` (nil: the beginning).
     func playVOD(_ item: WatchProgress, startAt: Double?, upNext: VODUpNext? = nil) {
-        do {
-            // A downloaded copy plays from this device, even offline.
-            let saved = Downloads.shared.file(for: item.itemID)
-            guard saved != nil || demo || sources.contains(where: { $0.id == item.sourceID }) else { throw CatalogError.rejected }
-            let url = try saved ?? (demo ? SampleVOD.streamURL
-                : provider.vodURL(kind: item.kind, providerID: item.providerID, container: VODFormat.requested(item.container),
-                                  secrets: KeychainStore.credentials(item.sourceID) ?? SourceSecrets()))
-            if watchingTwo { stopSecond() }
-            let channel = Channel(id: item.itemID, sourceID: item.sourceID, name: item.title, logo: item.artwork)
-            playback.play(channel, url: url, title: item.title, preferredLanguage: personal.value("preferences.audioLanguage", default: languages.first ?? "en"),
-                          live: false, startAt: startAt)
-            var started = item
-            started.updated = .now; started.watched = false
-            if startAt == nil { started.position = 0 }
-            activeSportsGameID = nil
-            nowPlayingVOD = started; vodUpNext = upNext
-            persistVOD(started)
-            if !showPlayer { playerSourceID = nil }
-            showPlayer = true
-        } catch { inform("Playback unavailable", safeError(error)) }
+        let saved = Downloads.shared.file(for: item.itemID)
+        guard saved != nil || demo || sources.contains(where: { $0.id == item.sourceID }) else {
+            inform("Playback unavailable", "This title’s source isn’t available on this device.")
+            return
+        }
+        pendingEpisode?.cancel()
+        if watchingTwo { stopSecond() }
+        let provider = provider, demo = demo
+        let channel = Channel(id: item.itemID, sourceID: item.sourceID, name: item.title, logo: item.artwork)
+        playback.play(channel, title: item.title, preferredLanguage: personal.value("preferences.audioLanguage", default: languages.first ?? "en"),
+                      live: false, startAt: startAt) {
+            if let saved { return saved }
+            if demo { return SampleVOD.streamURL }
+            guard let secrets = try KeychainStore.credentials(item.sourceID) else { throw CatalogError.rejected }
+            return try provider.vodURL(kind: item.kind, providerID: item.providerID, container: VODFormat.requested(item.container), secrets: secrets)
+        }
+        var started = item
+        started.updated = .now; started.watched = false; started.position = startAt ?? 0
+        activeSportsGameID = nil; rememberGameFeed = false
+        nowPlayingVOD = started; vodUpNext = upNext
+        vodPersisted = .now
+        if !showPlayer { playerSourceID = nil }
+        showPlayer = true
     }
 
     private func vodProgressed(_ position: Double, _ duration: Double, final: Bool) {
@@ -824,24 +1113,50 @@ struct AppNotice: Identifiable { let id = UUID(); var title: String; var message
     }
     func previousChannel() { if let previous = playback.previous, let channel = channelIndex[previous.id] { play(channel) } }
     func variants(of channel: Channel) -> [Channel] {
-        let group: [String] = personal.value(key(channel, "variants"), default: derivedVariants[channel.id] ?? playbackAlternatives[channel.id] ?? [channel.id])
-        return group.compactMap { channelIndex[$0] }
+        let group = PlaybackAlternatives.choices(for: channel.id, events: playbackAlternatives) { id in
+            personal.value("channel.\(id).variants", default: derivedVariants[id] ?? [id])
+        } separated: { id in
+            personal.value("channel.\(id).manual.variants", default: false)
+        }
+        return group.compactMap { channelIndex[$0] }.filter { !flag($0, "hidden") }
     }
-    func matchSportsGames() {
+    func advanceClock(to date: Date) {
+        clock = date
+        guard catalogReady, !demo, !preparingCatalog, !matchingGames, playback.channel == nil,
+              let lastMatch, date.timeIntervalSince(lastMatch.date) >= 900 else { return }
+        matchSportsGames()
+        refreshSchedules()
+    }
+
+    func matchSportsGames(force: Bool = false) {
+        // A metadata refresh can finish while the next lineup is being built.
+        // Only the published index can claim that lineup's matching revision.
+        guard !preparingCatalog else { return }
+        if !force, let lastMatch, lastMatch.catalog == preparationID, lastMatch.sports == sportsData.metadataRevision,
+           (0..<900).contains(clock.timeIntervalSince(lastMatch.date)) { return }
         sportsMatchTask?.cancel()
+        let token = UUID()
+        matchingID = token
         // Still preparing: keep the games and links the launch snapshot restored.
         guard let query = queryIndex else { matchingGames = false; return }
         guard !sportsData.reference.teams.isEmpty else {
             gameLinks = [:]; matchedSportsPrograms = []; matchingGames = false; sportsLinkRevision += 1; return
         }
         let index = sportsData.reference, refreshed = catalog.refreshed, date = clock
-        let revision = queryRevision, sportsRevision = sportsData.metadataRevision
+        let preparation = preparationID, sportsRevision = sportsData.metadataRevision
         matchingGames = true
+        lastMatch = (preparation, sportsRevision, date)
+        let answers = aiResults
         sportsMatchTask = Task { [weak self] in
+            defer {
+                if let self, self.matchingID == token {
+                    self.matchingGames = false
+                    if Task.isCancelled { self.lastMatch = nil }
+                }
+            }
             do {
-                let detected = self?.aiResults.detectedGames ?? [:]
-                let result = try await catalogWork { try query.guideGames(reference: index, refreshed: refreshed, at: date, detected: detected) }
-                guard !Task.isCancelled, let self, self.queryRevision == revision, self.sportsData.metadataRevision == sportsRevision else { return }
+                let result = try await catalogWork({ try query.guideGames(reference: index, refreshed: refreshed, at: date, detected: answers.detectedGames) }, priority: .utility)
+                guard !Task.isCancelled, let self, self.preparationID == preparation, self.sportsData.metadataRevision == sportsRevision else { return }
                 let links = result.links
                 self.sportsData.showGuideGames(result.index)
                 self.gameLinks = links
@@ -851,30 +1166,64 @@ struct AppNotice: Identifiable { let id = UUID(); var title: String; var message
                 self.saveLaunchSnapshot()
                 self.scheduleGameAlerts()
                 self.matchedSportsPrograms = Set(links.values.flatMap { $0.compactMap(\.programID) })
-                self.matchingGames = false; self.sportsLinkRevision += 1
-            } catch { if !Task.isCancelled { self?.matchingGames = false } }
+                self.sportsLinkRevision += 1
+            } catch { if self?.matchingID == token { self?.lastMatch = nil } }
         }
     }
     func waitForSportsMatching() async { await sportsMatchTask?.value }
-    func feeds(for gameID: String, playableOnly: Bool = false) -> [Channel] {
+    /// Snapshot links were already filtered when saved. Once the full directory
+    /// is ready, apply the current language and region settings to each link.
+    private func visibleFeed(_ link: SportsFeedLink, scope: ChannelAudience?) -> Channel? {
+        guard let channel = channelIndex[link.channelID], !flag(channel, "hidden"),
+              scope?.includes(language: language(channel), region: region(channel)) != false else { return nil }
+        return channel
+    }
+    func feedCount(for gameID: String, includeOtherLineups: Bool = false) -> Int {
+        let scope = catalogReady && !includeOtherLineups ? audience : nil
+        return (gameLinks[gameID] ?? []).count { visibleFeed($0, scope: scope) != nil }
+    }
+    /// The game page already has the ranked list. Derive availability directly
+    /// from link windows without sorting or resolving labels a second time.
+    func availableFeedIDs(for game: SportsGame) -> Set<String> {
+        guard game.canWatch(at: clock) else { return [] }
+        let date = clock
+        return Set((gameLinks[game.id] ?? []).compactMap { link in
+            link.isValid(at: date) ? visibleFeed(link, scope: nil)?.id : nil
+        })
+    }
+
+    func canPlayGame(_ game: SportsGame) -> Bool {
+        guard game.canWatch(at: clock) else { return false }
+        let scope = catalogReady ? audience : nil
+        return gameLinks[game.id]?.contains { $0.isValid(at: clock) && visibleFeed($0, scope: scope) != nil } == true
+    }
+    func isInLineup(_ channel: Channel) -> Bool {
+        !catalogReady || audience.includes(language: language(channel), region: region(channel))
+    }
+    func feeds(for gameID: String, playableOnly: Bool = false, includeOtherLineups: Bool = false) -> [Channel] {
         let date = clock
         if playableOnly, game(gameID)?.canWatch(at: date) != true { return [] }
-        let ranked = (gameLinks[gameID] ?? []).compactMap { link -> (Channel, Int)? in
-            // Before the full catalog, links come from the launch snapshot,
-            // which kept only feeds that matched the audience when saved.
-            guard (!playableOnly || link.isValid(at: date)), let channel = channelIndex[link.channelID], !flag(channel, "hidden"),
-                  !catalogReady || audience.includes(language: language(channel), region: region(channel)) else { return nil }
-            return (channel, feedScore(channel, evidence: link.evidence))
+        let scope = catalogReady ? audience : nil, preferred = languages.first
+        var seen = Set<String>()
+        let ranked = (gameLinks[gameID] ?? []).compactMap { link -> (channel: Channel, score: Int, label: String)? in
+            guard !playableOnly || link.isValid(at: date), let channel = visibleFeed(link, scope: nil) else { return nil }
+            let inLineup = scope?.includes(language: language(channel), region: region(channel)) != false
+            guard (includeOtherLineups || inLineup), seen.insert(channel.id).inserted else { return nil }
+            return (channel, feedScore(channel, evidence: link.evidence, preferred: preferred) + (inLineup ? 1000 : 0), name(channel))
         }
         // Best first, so Watch plays it: favorites, guide evidence, your
         // language, then picture quality; backups last.
-        return ranked.sorted { $0.1 != $1.1 ? $0.1 > $1.1 : name($0.0).localizedStandardCompare(name($1.0)) == .orderedAscending }.map(\.0)
+        return ranked.sorted {
+            if $0.score != $1.score { return $0.score > $1.score }
+            let order = $0.label.localizedStandardCompare($1.label)
+            return order == .orderedSame ? $0.channel.id < $1.channel.id : order == .orderedAscending
+        }.map(\.channel)
     }
 
-    private func feedScore(_ channel: Channel, evidence: String) -> Int {
+    private func feedScore(_ channel: Channel, evidence: String, preferred: String?) -> Int {
         var score = flag(channel, "favorite") ? 100 : 0
         score += evidence == "TV guide" ? 40 : evidence == "TV network" ? 20 : 30
-        if let preferred = languages.first, language(channel) == preferred { score += 15 }
+        if let preferred, language(channel) == preferred { score += 15 }
         let text = (channel.quality + " " + channel.name).uppercased()
         if text.contains("4K") || text.contains("UHD") { score += 12 } else if text.contains("FHD") || text.contains("1080") { score += 10 }
         else if text.contains("HD") { score += 8 } else if text.contains("SD") { score -= 5 }
@@ -884,31 +1233,76 @@ struct AppNotice: Identifiable { let id = UUID(); var title: String; var message
     /// A matched game, or one restored from the launch snapshot.
     func game(_ id: String) -> SportsGame? { sportsData.index.games[id] ?? homeSports.games.first { $0.id == id } }
     func watchGame(_ game: SportsGame, feed: Channel? = nil, source: String? = nil) {
-        let available = feeds(for: game.id, playableOnly: true)
-        if let feed, !available.contains(where: { $0.id == feed.id }) {
-            inform("Stream unavailable", "This stream is no longer matched to this game. Choose another stream."); return
+        if let feed {
+            // A direct selection needs one validity check before opening the player.
+            guard let current = self.game(game.id), current.canWatch(at: clock),
+                  let link = gameLinks[game.id]?.first(where: { $0.channelID == feed.id && $0.isValid(at: clock) }),
+                  let chosen = visibleFeed(link, scope: nil) else {
+                inform("Stream unavailable", "This stream is no longer matched to this game. Choose another stream.")
+                return
+            }
+            play(chosen, gameID: game.id, explicitFeed: true, source: source, rememberFeed: true)
+            return
         }
+        let available = feeds(for: game.id, playableOnly: true)
         let saved: String = personal.value("sports.feed.\(game.id)", default: "")
-        guard let chosen = feed.flatMap({ requested in available.first { $0.id == requested.id } }) ?? available.first(where: { $0.id == saved }) ?? available.first else {
+        guard let chosen = available.first(where: { $0.id == saved }) ?? available.first else {
             inform("No stream available now", "This game has no current matching feed in your lineup."); return
         }
-        if let feed { set("sports.feed.\(game.id)", feed.id) }
         play(chosen, gameID: game.id, explicitFeed: true, source: source)
     }
-    var playerFeeds: [Channel] {
-        guard let channel = playback.channel else { return [] }
-        let available = activeSportsGameID.map { feeds(for: $0, playableOnly: true) } ?? variants(of: channel)
+    func playerFeeds(second: Bool = false) -> [Channel] {
+        let controller = second ? secondPlayback : playback
+        let gameID = second ? secondGameID : activeSportsGameID
+        let otherID = second ? playback.channel?.id : secondPlayback.channel?.id
+        guard controller.isLive, let channel = controller.channel else { return [] }
+        let available = (gameID.map { feeds(for: $0, playableOnly: true, includeOtherLineups: true) } ?? variants(of: channel))
+            .filter { $0.id != otherID }
         return available.contains(where: { $0.id == channel.id }) ? available : [channel] + available
     }
-    func selectPlayerFeed(_ id: String) {
-        guard let feed = playerFeeds.first(where: { $0.id == id }), feed.id != playback.channel?.id else { return }
-        if let gameID = activeSportsGameID, let game = sportsData.index.games[gameID] { watchGame(game, feed: feed) }
-        else { play(feed, explicitFeed: true) }
+
+    func selectPlayerFeed(_ id: String, second: Bool = false) {
+        guard let feed = playerFeeds(second: second).first(where: { $0.id == id }) else { return }
+        if second {
+            guard feed.id != secondPlayback.channel?.id else { return }
+            let keepSound = soundOnSecond
+            playSecond(feed, gameID: secondGameID)
+            focusSound(onSecond: keepSound)
+        } else if feed.id != playback.channel?.id {
+            if let gameID = activeSportsGameID, let game = game(gameID) { watchGame(game, feed: feed) }
+            else { play(feed, explicitFeed: true) }
+        }
     }
+
+    /// Resolve source and display names only once per option, including variants
+    /// whose cleaned names are identical.
+    func streamLabels(_ feeds: [Channel]) -> [String: String] {
+        let providers = Dictionary(sources.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
+        let showProvider = Set(feeds.map(\.sourceID)).count > 1
+        let showLanguage = Set(feeds.map { language($0) }).count > 1
+        let options = feeds.map { channel in
+            let quality = channel.quality.isEmpty || channel.quality == "Auto" ? ChannelOrganizer.quality(channel.name) : channel.quality
+            let language = showLanguage ? self.language(channel) : ""
+            let label = [name(channel), quality == "Auto" ? "" : quality,
+                         language.isEmpty ? "" : language.uppercased(), showProvider ? providers[channel.sourceID] ?? "" : ""]
+                .filter { !$0.isEmpty }.joined(separator: " · ")
+            return (channel.id, label)
+        }
+        let counts = Dictionary(options.map { ($0.1, 1) }, uniquingKeysWith: +)
+        var labels = [String: String](), positions = [String: Int]()
+        for (id, label) in options {
+            positions[label, default: 0] += 1
+            labels[id] = counts[label, default: 0] > 1 ? "\(label) · Feed \(positions[label, default: 1])" : label
+        }
+        return labels
+    }
+
     func splitVariants(of channel: Channel) {
         do {
             var updates: [String: Data?] = [:]
-            for variant in variants(of: channel) {
+            // Separating duplicate copies must not separate independent event slots.
+            let copies = personal.value(key(channel, "variants"), default: derivedVariants[channel.id] ?? [channel.id])
+            for variant in copies.compactMap({ channelIndex[$0] }) {
                 updates[key(variant, "variants")] = try JSONEncoder().encode([variant.id])
                 updates[key(variant, "manual.variants")] = try JSONEncoder().encode(true)
                 updates.updateValue(nil, forKey: key(variant, "preferredVariant"))
@@ -916,15 +1310,6 @@ struct AppNotice: Identifiable { let id = UUID(); var title: String; var message
             try personal.write(updates); rebuild()
         } catch { inform("Variants weren’t separated", error.localizedDescription) }
     }
-    private func offerAlternate() {
-        if nowPlayingVOD != nil { return }
-        guard let channel = playback.channel else { return }
-        let available = variants(of: channel).filter { $0.id != channel.id }
-        if !available.isEmpty {
-            playback.errorMessage = (playback.errorMessage ?? "This stream couldn’t reconnect.") + " Choose another stream below."
-        }
-    }
-
     func prepareOrganization(useCachedAI: Bool = true) {
         guard organizationRevision != queryRevision || organizationUsesCachedAI != useCachedAI else { return }
         organizationPreparation?.cancel()
@@ -954,11 +1339,6 @@ struct AppNotice: Identifiable { let id = UUID(); var title: String; var message
         }
     }
     func waitForOrganization() async { await organizationPreparation?.value }
-    /// Sorts, names and links the lineup with the user's OpenAI key, quietly.
-    /// Only the preferred audience is sent and unchanged groups are never
-    /// resent; placements are saved as `taxonomy.placement.*` and sync like
-    /// other personal choices. See `runAIJobs`.
-    func organizeInBackground() { runAIJobs() }
     func setGroupPath(_ group: CatalogNameGroup, path: [String]) {
         guard !path.isEmpty, path.count <= 4, path.allSatisfy(GroupNames.validLabel) else {
             inform("Check the category name", "Use up to four short category names, separated by /. Each name can contain letters, numbers, spaces, an apostrophe, an ampersand, or a hyphen."); return
@@ -972,7 +1352,7 @@ struct AppNotice: Identifiable { let id = UUID(); var title: String; var message
             try personal.write(updates); rebuild()
         } catch { inform("Correction could not be saved", safeError(error)) }
     }
-    func retryGroup(_ group: CatalogNameGroup) { remove("taxonomy.placement.\(group.id)") }
+    func retryGroup(_ group: CatalogNameGroup) { remove("taxonomy.placement.\(group.id)"); runAIJobs() }
     func applySuggestions(_ selected: [ChannelSuggestion], includeVariants: Bool) {
         do {
             var changes: [String: Data?] = [:]
@@ -1032,7 +1412,7 @@ struct AppNotice: Identifiable { let id = UUID(); var title: String; var message
         case "refresh": selectedTab = .home; Task { await refreshDueSources(force: true) }
         default: break
         }
-        if url.host == "play", let id = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "id" })?.value {
+        if url.host == "play", let id {
             if let channel = channelIndex[id] { play(channel) }
             else { inform("Channel unavailable", "This channel is no longer in the current lineup. Refresh its source or choose another channel.") }
         }
@@ -1073,15 +1453,20 @@ struct AppNotice: Identifiable { let id = UUID(); var title: String; var message
             guard let kind = due else { continue }
             UserDefaults.standard.set(Date.now, forKey: attemptKey(source, kind))
             if kind == .playlist { UserDefaults.standard.set(Date.now, forKey: attemptKey(source, .guide)) }
-            guard importTask == nil, let secrets = try? KeychainStore.credentials(source.id) else {
+            guard importTask == nil, let secrets = try? await catalogWork({ try KeychainStore.credentials(source.id) }, priority: .utility) else {
+                if Task.isCancelled { return false }
                 refreshMessage = "Connection details are unavailable for one of your sources."; success = false; continue
             }
+            guard !Task.isCancelled, importTask == nil else { return false }
+            guard sources.contains(source) else { continue }
             connect(source, secrets: secrets, persistConfiguration: false, kind: kind, quiet: !force)
             let result = await withTaskCancellationHandler {
                 await importTask?.value ?? false
             } onCancel: {
                 Task { @MainActor in self.cancelImport() }
             }
+            // Paused in the background: it resumes on return, and the rest follow then.
+            if lastImportPaused { return false }
             success = result && success
         }
         if success && !Task.isCancelled { refreshMessage = "Your sources are up to date." }

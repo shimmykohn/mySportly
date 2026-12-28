@@ -2,6 +2,7 @@ import SwiftUI
 
 struct ContentView: View {
     @Environment(AppStore.self) private var store
+    @Environment(\.openURL) private var openURL
     @Namespace private var playerNamespace
     var body: some View {
         @Bindable var store = store
@@ -20,7 +21,12 @@ struct ContentView: View {
         .fullScreenCover(isPresented: $store.showPlayer) {
             PlayerScreen().navigationTransition(.zoom(sourceID: store.playerSourceID ?? "player.accessory", in: playerNamespace))
         }
-        .alert(store.notice?.title ?? "mySportly", isPresented: Binding(get: { store.notice != nil }, set: { if !$0 { store.notice = nil } }), presenting: store.notice) { _ in Button("OK", role: .cancel) { store.notice = nil } } message: { Text($0.message) }
+        .alert(store.notice?.title ?? "mySportly", isPresented: Binding(get: { store.notice != nil }, set: { if !$0 { store.notice = nil } }), presenting: store.notice) { notice in
+            if let player = notice.suggestedPlayer {
+                Button("Get \(player.name)") { openURL(player.appStore) }
+            }
+            Button(notice.suggestedPlayer == nil ? "OK" : "Cancel", role: .cancel) { store.notice = nil }
+        } message: { Text($0.message) }
         .overlay { if store.loading && store.selectedTab != .home { ProgressView("Opening your saved lineup…").padding().background(.background, in: .rect(cornerRadius: 12)).accessibilityIdentifier("catalog-loading") } }
     }
 }
@@ -31,7 +37,10 @@ struct ChannelRow: View {
     var showProgram = true
     var body: some View {
         HStack(spacing: 12) {
-            AsyncImage(url: channel.logo) { image in image.resizable().scaledToFit() } placeholder: { Image(systemName: "tv").foregroundStyle(.secondary) }
+            ArtworkImage(url: channel.logo, pixels: 160) { phase in
+                if let image = phase.image { image.resizable().scaledToFit() }
+                else { Image(systemName: "tv").foregroundStyle(.secondary) }
+            }
                 .frame(width: 40, height: 40).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
                 Text(store.name(channel)).font(.headline).foregroundStyle(.primary)

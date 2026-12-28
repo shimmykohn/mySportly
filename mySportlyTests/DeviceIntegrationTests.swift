@@ -24,9 +24,67 @@ import XCTest
         XCTAssertFalse(playback.isLoading)
         XCTAssertFalse(playback.isPlaying)
         try await Task.sleep(for: .seconds(3))
-        XCTAssertTrue(playback.player.currentItem === item, "A permanent rejection must not trigger another connection.")
+        XCTAssertEqual(playback.channel?.id, channel.id)
+        XCTAssertNil(playback.player.currentItem, "A permanently rejected connection must be released.")
+        XCTAssertEqual(playback.timing?.reconnects, 0)
         playback.retry()
+        XCTAssertEqual(playback.channel?.id, channel.id)
+        XCTAssertNotNil(playback.player.currentItem)
         XCTAssertFalse(playback.player.currentItem === item, "An explicit Try Again still makes a new attempt.")
+    }
+
+    func testNewSelectionAndStopInvalidateUnfinishedAddressLookups() async throws {
+        for stop in [false, true] {
+            let playback = PlaybackController(secondary: true)
+            let slow = Channel(id: "slow", sourceID: UUID(), name: "Slow selection")
+            let next = Channel(id: "newer", sourceID: UUID(), name: "Newer selection")
+            let started = Mutex(false), returned = Mutex(false), gate = DispatchSemaphore(value: 0)
+            defer { gate.signal(); playback.stop() }
+            playback.play(slow, title: nil, preferredLanguage: "en") {
+                started.withLock { $0 = true }
+                _ = gate.wait(timeout: .now() + 5)
+                returned.withLock { $0 = true }
+                return URL(filePath: "/missing-test-media.m3u8")
+            }
+            XCTAssertEqual(playback.channel?.id, slow.id)
+            XCTAssertTrue(playback.isLoading)
+            XCTAssertNil(playback.currentURL)
+            try await waitUntil(timeout: 2) { started.withLock { $0 } }
+            if stop {
+                playback.stop()
+            } else {
+                playback.play(next, title: nil, preferredLanguage: "en") { throw CatalogError.rejected }
+                try await waitUntil(timeout: 2) { playback.errorMessage != nil }
+            }
+            gate.signal()
+            try await waitUntil(timeout: 2) { returned.withLock { $0 } }
+            try await Task.sleep(for: .milliseconds(100))
+            XCTAssertEqual(playback.channel?.id, stop ? nil : next.id)
+            XCTAssertEqual(playback.errorMessage == nil, stop)
+            XCTAssertFalse(playback.isLoading)
+            XCTAssertNil(playback.currentURL)
+            XCTAssertNil(playback.player.currentItem)
+        }
+    }
+
+    func testRetryRechecksOnlySelectedAddressAfterLookupFailure() async throws {
+        let playback = PlaybackController(secondary: true)
+        defer { playback.stop() }
+        let channel = Channel(id: "missing", sourceID: UUID(), name: "Missing address")
+        let calls = Mutex(0)
+        playback.play(channel, title: nil, preferredLanguage: "en") {
+            calls.withLock { $0 += 1 }
+            throw CatalogError.rejected
+        }
+        try await waitUntil(timeout: 2) { playback.errorMessage != nil }
+        XCTAssertEqual(calls.withLock { $0 }, 1)
+        playback.retry()
+        XCTAssertNil(playback.errorMessage)
+        try await waitUntil(timeout: 2) { playback.errorMessage != nil }
+        XCTAssertEqual(calls.withLock { $0 }, 2)
+        XCTAssertEqual(playback.channel?.id, channel.id)
+        XCTAssertNil(playback.player.currentItem)
+        XCTAssertEqual(playback.timing?.reconnects, 0)
     }
 
     func testGuideDownloadCanBeCancelledBeforeItStarts() async throws {

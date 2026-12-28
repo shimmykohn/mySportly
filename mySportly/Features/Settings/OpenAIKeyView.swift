@@ -14,19 +14,28 @@ struct OpenAIKeyView: View {
                     .accessibilityIdentifier("openai-status")
                 if let problem = openAI.lastProblem { Text(problem).foregroundStyle(.secondary) }
             }
-            if openAI.configured { AIActivitySection() }
+            if openAI.configured {
+                Section {
+                    Toggle("Review Entire Lineup", isOn: Binding(get: { store.reviewsFullCatalog }, set: {
+                        store.set("preferences.aiFullCatalog", $0)
+                    }))
+                } footer: {
+                    Text("By default, local rules handle clear names and categories. AI helps with uncertain game listings, duplicate feeds and unclear labels. A full review also sends remaining eligible channels and titles for sorting and genres. It can use more paid requests.")
+                }
+                AIActivitySection()
+            }
             Section {
                 SecureField(openAI.configured ? "Replace Key" : "API Key", text: $key)
                     .textContentType(.password).autocorrectionDisabled().textInputAutocapitalization(.never)
                     .accessibilityIdentifier("openai-key-field")
                 Button("Save") {
-                    do { try openAI.save(key); key = ""; error = nil; store.organizeInBackground() }
+                    do { try openAI.save(key); key = ""; error = nil; store.runAIJobs(shown: true) }
                     catch { self.error = (error as? LocalizedError)?.errorDescription ?? "The key couldn’t be saved." }
                 }
                 .disabled(key.isEmpty)
                 if let error { Text(error).foregroundStyle(.red) }
             } footer: {
-                Text("Stored only in this device’s Keychain. Used to organize your channels, combine duplicate feeds and tidy channel, movie and show names with GPT-6 Luna, find games in the guide, and understand searches the app can’t match on its own. Only channel names in your regions and languages are sent, never stream addresses.")
+                Text("Your key stays in this device’s Keychain. The app can send channel and folder names in your preferred regions and languages, guide text, movie and show titles in your Watch languages, and submitted searches without local matches. It does not send stream addresses or provider sign-in details.")
             }
             if openAI.configured {
                 Section { Button("Remove Key", role: .destructive) { try? openAI.remove() } }
@@ -40,8 +49,10 @@ struct OpenAIKeyView: View {
 private struct AIActivitySection: View {
     @Environment(AppStore.self) private var store
 
+    @State private var summary = AIResults().summary
+    @State private var examples: [(before: String, after: String)] = []
+
     var body: some View {
-        let summary = store.aiResults.summary
         Section {
             if let activity = store.aiActivity {
                 HStack(spacing: 10) {
@@ -71,7 +82,6 @@ private struct AIActivitySection: View {
                 .accessibilityElement(children: .combine)
                 .accessibilityIdentifier("ai-cost")
             }
-            let examples = store.aiResults.examples()
             if !examples.isEmpty {
                 DisclosureGroup("What AI Changed") {
                     ForEach(examples, id: \.before) { example in
@@ -84,13 +94,24 @@ private struct AIActivitySection: View {
                 }
                 .accessibilityIdentifier("ai-examples")
             }
-            Button("Check Now") { store.runAIJobs() }
-                .disabled(store.aiActivity != nil || !store.catalogReady || store.demo)
+            if store.playback.channel != nil {
+                Text("Catalog checks resume after you stop playback.").font(.footnote).foregroundStyle(.secondary)
+            } else if store.preparingCatalog {
+                Text("Waiting for your updated lineup.").font(.footnote).foregroundStyle(.secondary)
+            }
+            Button("Check Now") { store.runAIJobs(shown: true) }
+                .disabled(store.aiRunning || !store.catalogReady || store.preparingCatalog || store.demo || store.playback.channel != nil)
                 .accessibilityIdentifier("ai-run-now")
         } header: {
             Text("Activity")
         } footer: {
-            Text("Runs after your lineup loads, when you open the app and after each refresh. Only new channels and listings are sent. The cost is estimated on this iPhone from the tokens each request used at GPT-6 Luna’s published prices; your OpenAI bill is the record.")
+            Text("New items are checked after refreshes and on return to the app. Completed work is saved. Favorites do not start a new check. Costs are estimates from token usage. Check your OpenAI account for billed amounts.")
+        }
+        .task(id: store.aiResultsRevision) {
+            let results = store.aiResults
+            if let values = try? await catalogWork({ (results.summary, results.examples()) }, priority: .utility), !Task.isCancelled {
+                (summary, examples) = values
+            }
         }
     }
 

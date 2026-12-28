@@ -10,70 +10,50 @@ enum ExternalPlayer: String, CaseIterable, Identifiable {
     var appStore: URL {
         URL(string: self == .infuse ? "https://apps.apple.com/app/id1136220934" : "https://apps.apple.com/app/id650377962")!
     }
-    @MainActor var isInstalled: Bool { URL(string: "\(scheme)://").map(UIApplication.shared.canOpenURL) ?? false }
     func link(for media: URL) -> URL? {
         guard let encoded = media.absoluteString.addingPercentEncoding(withAllowedCharacters: .alphanumerics) else { return nil }
         let action = self == .infuse ? "play" : "stream"
         return URL(string: "\(scheme)://x-callback-url/\(action)?url=\(encoded)")
     }
+
+    // Probing installed apps for every poster adds synchronous work to scrolling.
+    // Only resolve the address and open the specific app the viewer requested.
+    @MainActor func open(_ item: WatchProgress, store: AppStore) async {
+        guard let media = await store.externalMediaURL(item), let link = link(for: media) else {
+            store.inform("Couldn’t open", "This title’s address isn’t available right now.")
+            return
+        }
+        if !(await UIApplication.shared.open(link, options: [:])) {
+            store.notice = AppNotice(title: "Couldn’t open \(name)", message: "Check that \(name) is installed or choose another player.", suggestedPlayer: self)
+        }
+    }
 }
 
-/// "Open in Infuse / VLC" for a title that may not play here, or links to get them.
 struct OpenElsewhere: View {
     @Environment(AppStore.self) private var store
-    @Environment(\.openURL) private var openURL
     let item: WatchProgress
 
     var body: some View {
-        let installed = ExternalPlayer.allCases.filter(\.isInstalled)
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 10) {
-                if installed.isEmpty {
-                    ForEach(ExternalPlayer.allCases) { app in
-                        Button("Get \(app.name)", systemImage: "arrow.down.app") { openURL(app.appStore) }
-                    }
-                } else {
-                    ForEach(installed) { app in
-                        Button("Open in \(app.name)", systemImage: "arrow.up.forward.app") { open(in: app) }
-                            .accessibilityIdentifier("open-in-\(app.rawValue)")
-                    }
+        HStack(spacing: 10) {
+            ForEach(ExternalPlayer.allCases) { app in
+                Button("Open in \(app.name)", systemImage: "arrow.up.forward.app") {
+                    Task { await app.open(item, store: store) }
                 }
+                .accessibilityIdentifier("open-in-\(app.rawValue)")
             }
-            .buttonStyle(.glass)
         }
-    }
-
-    private func open(in app: ExternalPlayer) {
-        guard let media = store.externalMediaURL(item), let link = app.link(for: media) else {
-            store.inform("Couldn’t open", "This title’s address isn’t available right now."); return
-        }
-        openURL(link)
+        .buttonStyle(.glass)
     }
 }
 
-/// Menu items for a title's long-press menu: play it in Infuse or VLC, or
-/// get one of them.
 struct ExternalPlayItems: View {
     @Environment(AppStore.self) private var store
-    @Environment(\.openURL) private var openURL
     let item: WatchProgress
 
     var body: some View {
-        let installed = ExternalPlayer.allCases.filter(\.isInstalled)
-        if installed.isEmpty {
-            Menu("Play in Another App", systemImage: "arrow.up.forward.app") {
-                ForEach(ExternalPlayer.allCases) { app in
-                    Button("Get \(app.name)", systemImage: "arrow.down.app") { openURL(app.appStore) }
-                }
-            }
-        } else {
-            ForEach(installed) { app in
-                Button("Play in \(app.name)", systemImage: "arrow.up.forward.app") {
-                    guard let media = store.externalMediaURL(item), let link = app.link(for: media) else {
-                        store.inform("Couldn’t open", "This title’s address isn’t available right now."); return
-                    }
-                    openURL(link)
-                }
+        ForEach(ExternalPlayer.allCases) { app in
+            Button("Play in \(app.name)", systemImage: "arrow.up.forward.app") {
+                Task { await app.open(item, store: store) }
             }
         }
     }

@@ -20,6 +20,16 @@ import Observation
     private(set) var revision = 0
     @ObservationIgnored private var catalogs: [UUID: VODCatalog] = [:]
     @ObservationIgnored private var loadTask: Task<Void, Never>?
+    @ObservationIgnored private var loadID = UUID()
+    @ObservationIgnored private var requestedSources = Set<UUID>()
+    @ObservationIgnored private var lastFailure: Date?
+    @ObservationIgnored private var buildTask: Task<Built?, Never>?
+    @ObservationIgnored private var detailGeneration = 0
+    /// Changes only when the underlying provider lists change.
+    private(set) var catalogRevision = 0
+    private(set) var genreList: [String] = []
+    private(set) var movieDecades: [Int] = []
+    private(set) var seriesDecades: [Int] = []
     @ObservationIgnored private var movieDetails: [String: MovieDetail] = [:]
     @ObservationIgnored private var seriesDetails: [String: SeriesDetail] = [:]
     /// The AI's titles, genres and copies, by raw provider title.
@@ -51,56 +61,108 @@ import Observation
     /// The other copies of a movie, for "Other Versions".
     func versions(of movie: Movie) -> [Movie] { (versions[movie.id] ?? []).compactMap { hiddenCopies[$0] } }
     func versions(of show: Series) -> [Series] { (versions[show.id] ?? []).compactMap { hiddenShows[$0] } }
-    /// Raw titles of folded copies, so the AI keeps answering for them.
-    var versionTitles: (movies: [String], shows: [String]) { (hiddenCopies.values.map(\.rawTitle), hiddenShows.values.map(\.rawTitle)) }
-    /// Genres present, for the filter menu.
-    var genreList: [String] { Array(Set(genres.values)).sorted() }
+    /// Immutable inputs, including folded copies, to process outside the UI.
+    var titleInputs: (catalogs: [UUID: VODCatalog], languages: [String: String], scope: VODLanguages) {
+        (catalogs, itemLanguages, languages)
+    }
+    /// Prequels and sequels found from titles, by series name; see `VODFranchise`.
+    @ObservationIgnored private var franchises: [String: [Movie]] = [:]
+    /// The movies of `movie`'s series in release order, itself included; empty when it has none.
+    func franchise(of movie: Movie) -> [Movie] {
+        guard let key = VODFranchise.base(movie.title)?.key else { return [] }
+        return franchises[key] ?? []
+    }
+    var isFailed: Bool { if case .failed = state { true } else { false } }
 
-    /// Loads once per launch; `force` refetches every source (pull to refresh).
+    private func sourceIDs(_ sources: [TVSource], demo: Bool) -> Set<UUID> {
+        demo ? [SampleVOD.sourceID] : Set(sources.lazy.filter { $0.kind == .xtream }.map(\.id))
+    }
+
+    func needsLoad(sources: [TVSource], demo: Bool) -> Bool {
+        if sourceIDs(sources, demo: demo) != requestedSources || state == .idle || state == .loading { return true }
+        if let lastFailure { return Date.now.timeIntervalSince(lastFailure) >= 60 }
+        return isStale && loadTask == nil
+    }
+
+    /// Coalesce callers and retry a failed refresh after a short backoff.
+    /// A newly added source should load even after visiting an empty Watch tab.
     func load(sources: [TVSource], provider: ProviderClient, cache: CatalogCache, demo: Bool, force: Bool = false) async {
-        if let loadTask { return await loadTask.value }
-        guard force || state == .idle || isStale else { return }
+        let ids = sourceIDs(sources, demo: demo)
+        if let loadTask, ids == requestedSources { return await loadTask.value }
+        let changed = ids != requestedSources
+        guard changed || force || state == .idle || isStale || lastFailure != nil else { return }
+        if !changed, !force, let lastFailure, Date.now.timeIntervalSince(lastFailure) < 60 { return }
+        loadTask?.cancel()
+        let token = UUID()
+        loadID = token
+        requestedSources = ids
         let task = Task { await run(sources: sources, provider: provider, cache: cache, demo: demo, force: force) }
         loadTask = task
         await task.value
-        loadTask = nil
+        if token == loadID { loadTask = nil }
     }
 
     private var isStale: Bool { catalogs.values.contains { $0.isStale(at: .now) } }
 
     private func run(sources: [TVSource], provider: ProviderClient, cache: CatalogCache, demo: Bool, force: Bool) async {
+        guard !Task.isCancelled else { return }
+        lastFailure = nil
+        refreshProblem = nil
+        refreshing = false
         if demo {
             catalogs = [SampleVOD.sourceID: SampleVOD.catalog]
-            await publish(); state = .ready; return
+            catalogRevision += 1
+            await publish()
+            if !Task.isCancelled { state = .ready }
+            return
         }
         let xtream = sources.filter { $0.kind == .xtream }
-        catalogs = catalogs.filter { id, _ in xtream.contains { $0.id == id } }
-        if catalogs.isEmpty, state != .ready { state = .loading }
-        // Saved copies first, so the tab fills right away.
-        for source in xtream where catalogs[source.id] == nil {
-            if let saved = await cache.loadVOD(source.id) { catalogs[source.id] = saved }
+        var changed = !Set(catalogs.keys).isSubset(of: requestedSources)
+        if changed {
+            catalogs = catalogs.filter { requestedSources.contains($0.key) }
+            discardDetails()
         }
-        if !catalogs.isEmpty { await publish(); state = .ready }
+        if catalogs.isEmpty { state = .loading }
+        for source in xtream where catalogs[source.id] == nil {
+            let saved = await cache.loadVOD(source.id)
+            guard !Task.isCancelled else { return }
+            if let saved { catalogs[source.id] = saved; changed = true }
+        }
+        if changed {
+            catalogRevision += 1
+            await publish()
+            guard !Task.isCancelled else { return }
+        }
+        if !catalogs.isEmpty { state = .ready }
         let due = xtream.filter { force || catalogs[$0.id]?.isStale(at: .now) ?? true }
         guard !due.isEmpty else { state = .ready; return }
         refreshing = true
         var failure: String?
+        var downloaded = false
         for source in due {
             do {
-                let secrets = try KeychainStore.credentials(source.id) ?? SourceSecrets()
+                try Task.checkCancellation()
+                guard let secrets = try await catalogWork({ try KeychainStore.credentials(source.id) }) else { throw CatalogError.rejected }
+                try Task.checkCancellation()
                 let fresh = try await provider.vodCatalog(source, secrets: secrets)
-                // A provider hiccup (a busy account, an error page) can come
-                // back as an empty list; keep the saved one instead of
-                // blanking the shelf, and try again next time.
+                try Task.checkCancellation()
                 let kept = VODCatalog.keepingSaved(fresh: fresh, saved: catalogs[source.id])
                 catalogs[source.id] = kept.catalog
+                downloaded = true
                 if kept.complete { try? await cache.saveVOD(kept.catalog) }
                 else { failure = "Your provider sent an empty list. Showing the saved one." }
             } catch is CancellationError { break }
-            catch { failure = (error as? LocalizedError)?.errorDescription ?? "Couldn’t refresh movies and shows." }
+            catch { failure = (error as? CatalogError)?.errorDescription ?? "Couldn’t refresh movies and shows." }
+        }
+        guard !Task.isCancelled else { return }
+        if downloaded {
+            catalogRevision += 1
+            discardDetails()
+            await publish()
+            guard !Task.isCancelled else { return }
         }
         refreshing = false
-        await publish()
+        lastFailure = failure == nil ? nil : .now
         if catalogs.isEmpty, let failure { state = .failed(failure) } else { state = .ready }
         refreshProblem = failure != nil && !catalogs.isEmpty ? "Couldn’t refresh movies and shows. Showing the saved list." : nil
     }
@@ -127,27 +189,47 @@ import Observation
         var genres: [String: String], versions: [String: [String]], hiddenMovies: [String: Movie], hiddenSeries: [String: Series]
         var languages: [String: String], available: [String], hidden: (movies: Int, shows: Int)
         var movieIndex: [String: Int], showIndex: [String: Int]
+        var franchises: [String: [Movie]]
+        var genreList: [String], movieDecades: [Int], seriesDecades: [Int]
     }
 
     private func publish() async {
-        let catalogs = Array(catalogs.values), decisions = decisions, scope = languages
+        let catalogs = catalogs.values.sorted { $0.sourceID.uuidString < $1.sourceID.uuidString }, decisions = decisions, scope = languages
         publishGeneration += 1
         let generation = publishGeneration
-        let built = await Task.detached(priority: .userInitiated) { () -> Built in
+        buildTask?.cancel()
+        let task = Task.detached(priority: .userInitiated) { () -> Built? in
+            guard !Task.isCancelled else { return nil }
             var movies = catalogs.flatMap(\.movies), series = catalogs.flatMap(\.series)
-            for index in movies.indices { if let title = decisions.titles[movies[index].rawTitle] { movies[index].title = title } }
-            for index in series.indices { if let title = decisions.titles[series[index].rawTitle] { series[index].title = title } }
+            if !decisions.titles.isEmpty {
+                for index in movies.indices {
+                    if index.isMultiple(of: 256), Task.isCancelled { return nil }
+                    if let title = decisions.titles[movies[index].rawTitle] { movies[index].title = title }
+                }
+                for index in series.indices {
+                    if index.isMultiple(of: 256), Task.isCancelled { return nil }
+                    if let title = decisions.titles[series[index].rawTitle] { series[index].title = title }
+                }
+            }
             let movieCategories = Dictionary(catalogs.map { ($0.sourceID, $0.movieCategories) }, uniquingKeysWith: { a, _ in a })
             let seriesCategories = Dictionary(catalogs.map { ($0.sourceID, $0.seriesCategories) }, uniquingKeysWith: { a, _ in a })
             // Each title's language, from its own tags or its folder's.
             var language: [String: String] = [:]
             let movieFolders = VODShelf.categoryNames(movies, categories: movieCategories)
             let showFolders = VODShelf.categoryNames(series, categories: seriesCategories)
-            for movie in movies { language[movie.id] = VODLanguage.detect(category: movieFolders[movie.id] ?? "", title: movie.rawTitle) }
-            for show in series { language[show.id] = VODLanguage.detect(category: showFolders[show.id] ?? "", title: show.rawTitle) }
+            for (index, movie) in movies.enumerated() {
+                if index.isMultiple(of: 128), Task.isCancelled { return nil }
+                language[movie.id] = VODLanguage.detect(category: movieFolders[movie.id] ?? "", title: movie.rawTitle)
+            }
+            for (index, show) in series.enumerated() {
+                if index.isMultiple(of: 128), Task.isCancelled { return nil }
+                language[show.id] = VODLanguage.detect(category: showFolders[show.id] ?? "", title: show.rawTitle)
+            }
             // A copy in the user's language stands for the others.
             let (shownMovies, movieCopies, hiddenMovies) = VODCopies.fold(movies, copies: decisions.copies) { scope.rank(language[$0.id] ?? "") }
+            guard !Task.isCancelled else { return nil }
             let (shownSeries, seriesCopies, hiddenSeries) = VODCopies.fold(series, copies: decisions.copies) { scope.rank(language[$0.id] ?? "") }
+            guard !Task.isCancelled else { return nil }
             let movieShelf = shownMovies.filter { scope.includes(language[$0.id] ?? "") }
             let seriesShelf = shownSeries.filter { scope.includes(language[$0.id] ?? "") }
             var genres: [String: String] = [:]
@@ -162,31 +244,52 @@ import Observation
                          hiddenMovies: hiddenMovies, hiddenSeries: hiddenSeries, languages: language, available: available,
                          hidden: (shownMovies.count - movieShelf.count, shownSeries.count - seriesShelf.count),
                          movieIndex: Dictionary(shownMovies.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { first, _ in first }),
-                         showIndex: Dictionary(shownSeries.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { first, _ in first }))
-        }.value
-        // A newer build (another language or answers) already started.
-        guard generation == publishGeneration else { return }
+                         showIndex: Dictionary(shownSeries.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { first, _ in first }),
+                         franchises: VODFranchise.groups(shownMovies), genreList: Array(Set(genres.values)).sorted(),
+                         movieDecades: VODFilter.decades(movieShelf), seriesDecades: VODFilter.decades(seriesShelf))
+        }
+        buildTask = task
+        guard let built = await task.value, generation == publishGeneration else { return }
+        buildTask = nil
+        (genreList, movieDecades, seriesDecades) = (built.genreList, built.movieDecades, built.seriesDecades)
         (movies, series, movieRows, seriesRows, recentMovies) = (built.movies, built.series, built.movieRows, built.seriesRows, built.recent)
         (genres, versions, hiddenCopies, hiddenShows) = (built.genres, built.versions, built.hiddenMovies, built.hiddenSeries)
         (itemLanguages, availableLanguages, hiddenByLanguage) = (built.languages, built.available, built.hidden)
         (movieIndex, showIndex) = (built.movieIndex, built.showIndex)
+        franchises = built.franchises
         tmdbIndex = nil
         revision += 1
     }
 
     func forget(_ sourceID: UUID, cache: CatalogCache) async {
+        loadID = UUID()
+        loadTask?.cancel(); loadTask = nil
+        buildTask?.cancel(); publishGeneration += 1
+        requestedSources.remove(sourceID)
         catalogs.removeValue(forKey: sourceID)
+        catalogRevision += 1
+        discardDetails()
+        refreshing = false; refreshProblem = nil; lastFailure = nil; state = .idle
         await cache.removeVOD(sourceID)
         await publish()
     }
 
     // MARK: Details, fetched when a page opens
 
+    private func discardDetails() {
+        detailGeneration += 1
+        movieDetails.removeAll()
+        seriesDetails.removeAll()
+    }
+
     func detail(for movie: Movie, provider: ProviderClient, demo: Bool) async -> MovieDetail? {
         if let saved = movieDetails[movie.id] { return saved }
         if demo { return SampleVOD.movieDetail(movie) }
-        guard let secrets = try? KeychainStore.credentials(movie.sourceID),
-              let detail = try? await provider.movieDetail(movie, secrets: secrets) else { return nil }
+        let generation = detailGeneration
+        guard let secrets = try? await catalogWork({ try KeychainStore.credentials(movie.sourceID) }), !Task.isCancelled,
+              let detail = try? await provider.movieDetail(movie, secrets: secrets),
+              !Task.isCancelled, generation == detailGeneration else { return nil }
+        if movieDetails.count >= 64, let oldest = movieDetails.keys.first { movieDetails.removeValue(forKey: oldest) }
         movieDetails[movie.id] = detail
         return detail
     }
@@ -194,8 +297,11 @@ import Observation
     func detail(for show: Series, provider: ProviderClient, demo: Bool) async -> SeriesDetail? {
         if let saved = seriesDetails[show.id] { return saved }
         if demo { return SampleVOD.seriesDetail(show) }
-        guard let secrets = try? KeychainStore.credentials(show.sourceID),
-              let detail = try? await provider.seriesDetail(show, secrets: secrets) else { return nil }
+        let generation = detailGeneration
+        guard let secrets = try? await catalogWork({ try KeychainStore.credentials(show.sourceID) }), !Task.isCancelled,
+              let detail = try? await provider.seriesDetail(show, secrets: secrets),
+              !Task.isCancelled, generation == detailGeneration else { return nil }
+        if seriesDetails.count >= 16, let oldest = seriesDetails.keys.first { seriesDetails.removeValue(forKey: oldest) }
         seriesDetails[show.id] = detail
         return detail
     }

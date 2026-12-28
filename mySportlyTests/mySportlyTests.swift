@@ -3,6 +3,22 @@ import Testing
 @testable import mySportly
 
 @MainActor @Suite(.serialized) struct AppStateTests {
+    @Test func rapidFavoriteChangesPublishOnlyTheLatestMembershipWithoutRebuildingTheGuide() async throws {
+        let store = AppStore(inMemory: true)
+        await store.loadDemo()
+        let first = store.lineup[0], second = store.lineup[1]
+        let before = Set(store.favorites.map(\.id)), revision = store.guideRevision
+        for _ in 0..<8 { store.toggle(first, "favorite") }
+        store.toggle(second, "favorite")
+        await store.waitForCatalog()
+        let expected = before.symmetricDifference([second.id])
+        #expect(Set(store.favorites.map(\.id)) == expected)
+        let directory = try #require(store.directory)
+        #expect(Set(directory.favorites.map(\.id)) == expected)
+        #expect(store.guideRevision == revision)
+        #expect(!store.preparingCatalog)
+    }
+
     @Test func followsMigrateOnceAndOldListsNeverResurrectRemovedTeams() async throws {
         let store = AppStore(inMemory: true); await store.loadDemo()
         let revision = store.queryRevision

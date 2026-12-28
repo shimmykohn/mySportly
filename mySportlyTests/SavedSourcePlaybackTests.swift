@@ -16,7 +16,6 @@ import XCTest
                 return name.contains("cowboys") && name.contains("packers")
             }
             print("[ReportedPlayback] matching_feeds=\(candidates.count)")
-            for candidate in candidates.prefix(12) { print("[ReportedPlayback] candidate=\(candidate.name)") }
             let channel = try XCTUnwrap(candidates.first { $0.name.lowercased().contains("4k") }, "Reported 4K game must exist in the saved catalog")
             let secrets = try XCTUnwrap(KeychainStore.credentials(channel.sourceID))
             let provider = ProviderClient()
@@ -35,20 +34,32 @@ import XCTest
             let start = ContinuousClock.now
             let groups = PlaybackAlternatives.groups(candidates)
             let alternateIDs = groups[channel.id] ?? []
-            let alternates = try candidates.filter { $0.id != channel.id && alternateIDs.contains($0.id) }.map {
-                PlaybackAlternative(channel: $0, url: try provider.playbackURL($0, secrets: secrets))
-            }
+            let alternates = candidates.filter { $0.id != channel.id && alternateIDs.contains($0.id) }
             XCTAssertEqual(alternates.count, 1, "Only the exact same source/event/time is eligible")
-            playback.play(channel, url: try provider.playbackURL(channel, secrets: secrets), title: nil, preferredLanguage: "en", alternates: alternates)
+            playback.play(channel, url: try provider.playbackURL(channel, secrets: secrets), title: nil, preferredLanguage: "en")
             let deadline = Date.now + 40
-            while (!layer.isReadyForDisplay || !playback.isPlaying || playback.player.currentTime().seconds < 2) && Date.now < deadline && playback.errorMessage == nil { try await Task.sleep(for: .milliseconds(200)) }
+            while (!layer.isReadyForDisplay || !playback.isPlaying || playback.player.currentTime().seconds < 2)
+                    && Date.now < deadline && playback.errorMessage == nil && !playback.videoUnavailable {
+                try await Task.sleep(for: .milliseconds(200))
+            }
+            XCTAssertEqual(playback.channel?.id, channel.id)
+            if playback.errorMessage != nil || playback.videoUnavailable {
+                let other = try XCTUnwrap(alternates.first)
+                // This explicit second play stands in for choosing the other feed.
+                playback.play(other, url: try provider.playbackURL(other, secrets: secrets), title: nil, preferredLanguage: "en")
+                let otherDeadline = Date.now + 40
+                while (!layer.isReadyForDisplay || !playback.isPlaying || playback.player.currentTime().seconds < 2)
+                        && Date.now < otherDeadline && playback.errorMessage == nil {
+                    try await Task.sleep(for: .milliseconds(200))
+                }
+                XCTAssertEqual(playback.channel?.id, other.id)
+            }
             let item = try XCTUnwrap(playback.player.currentItem)
             print("[ReportedPlayback] first_frame=\(layer.isReadyForDisplay) playing=\(playback.isPlaying) size=\(item.presentationSize) status=\(item.status.rawValue) elapsed=\(start.duration(to: .now)) external=\(playback.player.isExternalPlaybackActive)")
-            XCTAssertTrue(layer.isReadyForDisplay, "The reported feed must recover actual video through the matching alternative")
+            XCTAssertTrue(layer.isReadyForDisplay, "The selected feed or an explicitly chosen alternative must show video")
             XCTAssertTrue(playback.isPlaying)
             XCTAssertGreaterThan(playback.player.currentTime().seconds, 1)
             XCTAssertFalse(playback.videoUnavailable)
-            if playback.channel?.id != channel.id { XCTAssertNotNil(playback.playbackNotice) }
             for track in item.tracks {
                 guard let assetTrack = track.assetTrack else { continue }
                 let formats = (try? await assetTrack.load(.formatDescriptions)) ?? []
