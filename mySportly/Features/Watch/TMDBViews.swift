@@ -23,7 +23,7 @@ struct BackdropCarousel: View {
         let run = Run(urls: urls, rotate: rotating && !reduceMotion && urls.count > 1)
         ZStack {
             if !coversFallback {
-                AsyncImage(url: fallback) { phase in
+                ArtworkImage(url: fallback, pixels: 1_280) { phase in
                     if let image = phase.image { image.resizable().scaledToFill() } else { Rectangle().fill(.fill.tertiary) }
                 }
             }
@@ -74,18 +74,6 @@ struct BackdropCarousel: View {
     }
 }
 
-/// Downloads and decodes artwork off the main thread; the shared URL cache
-/// keeps a repeat off the network.
-enum ArtworkLoader {
-    static func image(_ url: URL) async -> CGImage? {
-        await Task.detached(priority: .userInitiated) { () -> CGImage? in
-            guard let loaded = try? await URLSession.shared.data(from: url), (loaded.1 as? HTTPURLResponse)?.statusCode == 200,
-                  let source = CGImageSourceCreateWithData(loaded.0 as CFData, nil) else { return nil }
-            return CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
-        }.value
-    }
-}
-
 /// TMDB's title logo in place of the title text. The text shows until the
 /// logo loads (or when there's none), and stays the logo's spoken label.
 struct TitleLogo<Fallback: View>: View {
@@ -96,7 +84,7 @@ struct TitleLogo<Fallback: View>: View {
     @ViewBuilder let fallback: Fallback
 
     var body: some View {
-        AsyncImage(url: url, transaction: Transaction(animation: .easeOut(duration: 0.3))) { phase in
+        ArtworkImage(url: url, pixels: 720, transaction: Transaction(animation: .easeOut(duration: 0.3))) { phase in
             if let image = phase.image {
                 image.resizable().scaledToFit()
                     .frame(maxWidth: maxWidth, maxHeight: maxHeight, alignment: .bottomLeading)
@@ -126,7 +114,7 @@ private struct CastCard: View {
 
     var body: some View {
         VStack(spacing: 6) {
-            AsyncImage(url: member.photo.flatMap { TMDBImage.url($0, size: .profile) }) { phase in
+            ArtworkImage(url: member.photo.flatMap { TMDBImage.url($0, size: .profile) }, pixels: 320) { phase in
                 if let image = phase.image { image.resizable().scaledToFill() }
                 else {
                     Image(systemName: "person.fill").font(.title2).foregroundStyle(.secondary)

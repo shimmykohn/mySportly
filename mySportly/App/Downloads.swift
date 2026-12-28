@@ -151,13 +151,15 @@ struct DownloadRecord: Codable, Identifiable, Hashable {
         }
     }
 
+    private static let artworkSession = BoundedHTTP.makeSession(timeout: 15, resource: 30)
+
     private func fetchArtwork(_ record: DownloadRecord) {
         guard let url = record.item.artwork, url.scheme?.hasPrefix("http") == true else { return }
         let destination = Self.folder.appending(path: record.artworkName), id = record.id
         Task {
-            guard let loaded = try? await URLSession.shared.data(from: url),
-                  (loaded.1 as? HTTPURLResponse)?.statusCode == 200, loaded.0.count < 8 * 1024 * 1024,
-                  (try? loaded.0.write(to: destination)) != nil, records[id] != nil else { return }
+            guard let data = try? await BoundedHTTP.data(for: URLRequest(url: url), session: Self.artworkSession, limit: 8 * 1024 * 1024),
+                  records[id] != nil, (try? await catalogWork({ try data.write(to: destination, options: .atomic) }, priority: .utility)) != nil else { return }
+            guard records[id] != nil else { try? FileManager.default.removeItem(at: destination); return }
             records[id]?.hasArtwork = true
             save()
         }

@@ -30,12 +30,7 @@ actor SportsLogoCache {
             if data == nil {
                 do {
                     var request = URLRequest(url: url); request.timeoutInterval = 15
-                    let (bytes, response) = try await session.bytes(for: request)
-                    guard let http = response as? HTTPURLResponse, http.statusCode == 200,
-                          http.mimeType?.hasPrefix("image/") == true else { return nil }
-                    var downloaded = Data()
-                    for try await byte in bytes { downloaded.append(byte); if downloaded.count > 2_000_000 { return nil } }
-                    data = downloaded
+                    data = try await BoundedHTTP.data(for: request, session: session, limit: 2_000_000, requireImage: true)
                 } catch { return nil }
             }
             guard let data, data.count <= 2_000_000,
