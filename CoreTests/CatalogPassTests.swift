@@ -243,3 +243,62 @@ import Testing
         #expect(0.004.dollarText == "< $0.01")
     }
 }
+
+extension CatalogPassTests {
+    @Test func assistedPassUsesLocalAnswersAndAvoidsHiddenAndSensitiveLabels() throws {
+        let channels = [channel("clear", "Daily Sports"), channel("odd", "THE CHANNEL NEWS"),
+                        channel("ambiguous", "West Arena"), channel("unknown", "West County"),
+                        channel("hidden", "HIDDEN CHANNEL"), channel("url", "https://example.invalid/live"),
+                        channel("token", "Sports", group: "password=sample"),
+                        channel("foreign", "SPORTS CHANNEL", region: "FR", language: "fr")]
+        let directory = try ChannelDirectory(channels: channels, overrides: ["channel.hidden.hidden": Data("true".utf8)])
+        let index = directory.nameGroups, audience = ChannelAudience(scope: .preferred, languages: ["en"], regions: ["US"])
+        let unresolved = try #require(index.channelGroup["unknown"])
+        let rows = CatalogPass.channelRows(channels, groups: index, audience: audience,
+            asked: ["West Arena"], pendingGroups: [unresolved], limit: 100,
+            ambiguousFeeds: ["ambiguous"], hidden: directory.hiddenIDs)
+        #expect(Set(rows.map(\.name)) == ["THE CHANNEL NEWS", "West Arena", "West County"])
+        #expect(CatalogPass.channelRows(channels, groups: index, audience: audience, asked: ["THE CHANNEL NEWS"],
+            pendingGroups: [], limit: 100, ambiguousFeeds: [], hidden: directory.hiddenIDs).isEmpty)
+        #expect(CatalogPass.parallel <= 3)
+    }
+
+    @Test func clearMovieTitlesStayLocalUnlessFullReviewIsRequested() {
+        let titles = ["Arrival", "THE GREATEST GAME", "https://example.invalid/movie", "password=sample"]
+        let assisted = CatalogPass.titleRows(movies: titles, shows: [], asked: [], limit: 20, assisted: true)
+        #expect(assisted.map(\.name) == ["THE GREATEST GAME"])
+        #expect(CatalogPass.titleRows(movies: titles, shows: [], asked: [], limit: 20).count == 2)
+        #expect(CatalogPass.titleRows(movies: titles, shows: [], asked: [], limit: -1).isEmpty)
+    }
+
+    @Test func malformedModelIndexesNeverUnderflowOrCrossLink() throws {
+        let payload = #"{"rows":[{"n":-9223372036854775808,"name":"News"},{"n":1,"name":"News","same":-9223372036854775808}]}"#
+        let result = try CatalogPass.decode(response(payload), .channels, rows: [.init(key: "one", name: "News")])
+        #expect(result.count == 1)
+        #expect(result["one"]?.same == nil)
+    }
+}
+
+extension CatalogPassTests {
+    @Test func aFinalBatchDoesNotScheduleAnotherFullReview() throws {
+        let channels = [channel("a", "US| ESPN HD"), channel("b", "US| ESPN FHD"), channel("c", "US| Zulu")]
+        let groups = try ChannelDirectory(channels: channels).nameGroups
+        let plan = FeedMerging.candidatePlan(channels, strict: [])
+        let first = CatalogPass.channelPlan(channels, groups: groups, audience: .init(), asked: [], pendingGroups: [], limit: 2, clusters: plan.clusters)
+        #expect(first.hasMore)
+        #expect(first.rows.count == 2)
+        #expect(Set(first.rows.map(\.cluster)).count == 1)
+        let second = CatalogPass.channelPlan(channels, groups: groups, audience: .init(), asked: Set(first.rows.map(\.name)), pendingGroups: [], limit: 2, clusters: plan.clusters)
+        #expect(!second.hasMore)
+        #expect(second.rows.map(\.name) == ["US| Zulu"])
+        #expect(second.rows == CatalogPass.channelRows(channels, groups: groups, audience: .init(), asked: Set(first.rows.map(\.name)), pendingGroups: [], limit: 2))
+    }
+
+    @Test func sensitiveProviderFieldsStayOutOfAssistedRequests() {
+        for label in ["Username = Example", "Password: sample", "https://example.invalid/news", "prefix sk-examplevalue",
+                      "Authorization: Bearer sampletoken", "API-Key=sample", "token=sample", "Bearer sampletoken"] {
+            #expect(!CatalogPass.maySend(label))
+        }
+        #expect(CatalogPass.maySend("Sports: First Quarter - 8:00 PM"))
+    }
+}

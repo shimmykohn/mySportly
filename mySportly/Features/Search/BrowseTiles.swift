@@ -89,7 +89,9 @@ struct BrowseCategoryView: View {
             request.collapseVariants = true; request.excludeInactive = true; request.ranked = true
             // Favorites, your languages and regions, interests and history first.
             let preferences = store.recommendationPreferences
-            channels = (try? await catalogWork { try directory.browse(request, preferences: preferences) }) ?? []
+            let input = request
+            guard let result = try? await catalogWork({ try directory.browse(input, preferences: preferences) }), !Task.isCancelled else { return }
+            channels = result
         }
     }
 }

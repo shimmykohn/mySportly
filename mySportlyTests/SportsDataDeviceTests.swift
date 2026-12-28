@@ -122,11 +122,9 @@ final class SportsDataDeviceTests: XCTestCase {
             let window = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows).first(where: \.isKeyWindow)
             try XCTUnwrap(window).layer.addSublayer(layer)
             defer { player.stop(); layer.player = nil; layer.removeFromSuperlayer() }
-            let alternatives = try choices.filter { $0.0.id == selected.0.id && $0.1.sourceID == channel.sourceID && $0.1.id != channel.id }.prefix(2).map {
-                PlaybackAlternative(channel: $0.1, url: try provider.playbackURL($0.1, secrets: secrets))
-            }
+            let alternatives = choices.filter { $0.0.id == selected.0.id && $0.1.id != channel.id }
             let started = ContinuousClock.now
-            player.play(channel, url: try provider.playbackURL(channel, secrets: secrets), title: nil, preferredLanguage: "en", alternates: alternatives)
+            player.play(channel, url: try provider.playbackURL(channel, secrets: secrets), title: nil, preferredLanguage: "en")
             let deadline = Date.now + 45
             while (!layer.isReadyForDisplay || !player.isPlaying || player.player.currentTime().seconds < 2) && Date.now < deadline && player.errorMessage == nil {
                 try await Task.sleep(for: .milliseconds(200))

@@ -47,6 +47,17 @@ struct PreparedCatalogBenchmarkTests {
         _ = time("playbackAlternatives") { PlaybackAlternatives.groups(directory.lineup) }
         _ = try time("queryIndex") { try CatalogQueryIndex(channels: directory.lineup, programs: programs, metadata: directory.metadata, guideMatches: mappings.matches) }
         let full = try time("fullPrepared") { try PreparedCatalog(channels: channels, programs: programs, activeSources: [source], overrides: [:]) }
+        let favoriteIDs = Set(["3", "8", "15", "1024", "14500"])
+        let favoriteUpdate = time("favoritesOnly") { (full.directory.withFavorites(favoriteIDs), full.query.withFavorites(favoriteIDs)) }
+        #expect(favoriteUpdate.0.favorites.count == favoriteIDs.count)
+        #expect(favoriteUpdate.1.channelCount == full.query.channelCount)
+        let typed = try time("secondStreamSearch") { try full.directory.matchingChannels("Channel 19000", excluding: ["1", "2"]) }
+        #expect(!typed.isEmpty)
+        try time("guideRefresh") {
+            let updated = try PreparedCatalog(refreshingGuideFor: full.lineup, programs: programs, overrides: [:], stages: full.freshStages)
+            #expect(updated.freshStages == nil)
+            #expect(updated.query.channelCount == full.query.channelCount)
+        }
         let stagesData = try time("encodeStages") { try CatalogCodec.encode(full.freshStages) }
         let stages = try time("decodeStages(\(stagesData.count) bytes)") { try CatalogCodec.decode(PreparedStages?.self, from: stagesData) }
         let reused = try time("fullPreparedWithStages") { try PreparedCatalog(channels: channels, programs: programs, activeSources: [source], overrides: [:], stages: stages) }

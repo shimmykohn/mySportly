@@ -10,6 +10,16 @@ public struct LedgerRecord: Sendable {
 }
 public struct UndoChange: Codable, Sendable { public var key: String; public var before: Data?; public var applied: Data?; public var appliedMutationID: String }
 public enum PersonalLedger {
+    public static func isChannelFavorite(_ key: String) -> Bool {
+        key.hasPrefix("channel.") && key.hasSuffix(".favorite")
+    }
+    public static func favoriteIDs(in values: [String: Data]) -> Set<String> {
+        let decoder = JSONDecoder()
+        return Set(values.compactMap { key, data in
+            guard isChannelFavorite(key), (try? decoder.decode(Bool.self, from: data)) == true else { return nil }
+            return String(key.dropFirst("channel.".count).dropLast(".favorite".count))
+        })
+    }
     public static func resolve(_ records: some Sequence<LedgerRecord>) -> [String: LedgerValue] {
         var latest: [String: LedgerValue] = [:]
         for record in records {

@@ -29,7 +29,6 @@ public struct ChannelDirectory: Sendable {
         var language: String
         var region: String
         var hidden: Bool
-        var favorite: Bool
         var representative: Bool
         var inactive: Bool
     }
@@ -39,14 +38,18 @@ public struct ChannelDirectory: Sendable {
     public let sourceCounts: [UUID: Int]
     public let channels: [Channel]
     public let lineup: [Channel]
-    public let favorites: [Channel]
+    /// A second copy can have its own guide ID, regional edition or quality.
+    /// Keep it eligible as a game's feed, without putting it back into Search.
+    var foldedFeeds: [Channel] { entries.compactMap { !$0.hidden && !$0.representative ? $0.channel : nil } }
+    public private(set) var favorites: [Channel]
+    private var favoriteIDs: Set<String>
     public let metadata: [String: ChannelMetadata]
     private let providerLabels: [String: String]
     public let nameGroups: CatalogGroupIndex
 
     /// `resolvedMetadata` is the raw `ChannelMetadataResolver` output for these
     /// channels (see `PreparedStages`); channels missing from it are resolved here.
-    public init(channels: [Channel], overrides: [String: Data] = [:], resolvedMetadata: [String: ChannelMetadata] = [:]) throws {
+    public init(channels: [Channel], overrides: [String: Data] = [:], resolvedMetadata: [String: ChannelMetadata] = [:], derivedVariants: [String: [String]] = [:]) throws {
         let decoder = JSONDecoder()
         func value<T: Decodable>(_ channel: Channel, _ field: String, _ fallback: T) -> T {
             guard let data = overrides["channel.\(channel.id).\(field)"] else { return fallback }
@@ -54,6 +57,8 @@ public struct ChannelDirectory: Sendable {
         }
         var seenIDs = Set<String>()
         var sortable: [(channel: Channel, name: String, order: Int)] = []
+        sortable.reserveCapacity(channels.count)
+        seenIDs.reserveCapacity(channels.count)
         for (position, channel) in channels.enumerated() {
             if position.isMultiple(of: 256) { try Task.checkCancellation() }
             guard seenIDs.insert(channel.id).inserted else { continue }
@@ -72,11 +77,18 @@ public struct ChannelDirectory: Sendable {
         var providerLabels: [String: String] = [:]
         var entries: [Entry] = []
         entries.reserveCapacity(sortable.count)
+        metadata.reserveCapacity(sortable.count)
+        variants.reserveCapacity(sortable.count)
         for (position, item) in sortable.enumerated() {
             if position.isMultiple(of: 256) { try Task.checkCancellation() }
             let channel = item.channel
             let hidden = value(channel, "hidden", false)
-            let group = value(channel, "variants", [channel.id]).sorted().joined(separator: "|")
+            let group: String
+            if overrides["channel.\(channel.id).variants"] != nil {
+                group = value(channel, "variants", [channel.id]).sorted().joined(separator: "|")
+            } else if let members = derivedVariants[channel.id] {
+                group = members.joined(separator: "|")
+            } else { group = channel.id }
             let representative = !hidden && variants.insert(group).inserted
             var details = resolvedMetadata[channel.id] ?? resolver.resolve(channel)
             details.category = value(channel, "category", details.category)
@@ -89,10 +101,11 @@ public struct ChannelDirectory: Sendable {
             }
             entries.append(Entry(channel: channel, name: item.name, text: Self.fold(item.name + " " + details.category + " " + channel.group), category: details.category,
                 language: details.language, region: details.region,
-                hidden: hidden, favorite: value(channel, "favorite", false), representative: representative, inactive: ListingAvailability.isInactiveChannel(channel.name)))
+                hidden: hidden, representative: representative, inactive: ListingAvailability.isInactiveChannel(channel.name)))
         }
         let nameGroups = try CatalogGroupIndex(channels: entries.map(\.channel), metadata: metadata, placements: CatalogGroupIndex.savedPlacements(overrides))
         for position in entries.indices {
+            if nameGroups.placements.isEmpty { break }
             let channel = entries[position].channel
             guard !value(channel, "manual.category", false),
                   let groupID = nameGroups.channelGroup[channel.id], let group = nameGroups.byID[groupID],
@@ -109,20 +122,38 @@ public struct ChannelDirectory: Sendable {
         self.providerLabels = providerLabels
         self.channels = entries.map(\.channel)
         self.lineup = entries.filter(\.representative).map(\.channel)
-        self.favorites = entries.filter { $0.favorite && !$0.hidden }.map(\.channel)
+        let favoriteIDs = PersonalLedger.favoriteIDs(in: overrides)
+        self.favoriteIDs = favoriteIDs
+        self.favorites = Self.visibleFavorites(in: entries, ids: favoriteIDs)
         self.categories = Array(Set(entries.map(\.category))).sorted()
         self.visibleCategories = Array(Set(entries.filter(\.representative).map(\.category))).sorted()
         self.sourceCounts = entries.reduce(into: [:]) { $0[$1.channel.sourceID, default: 0] += 1 }
     }
 
-    public func browse(_ request: ChannelBrowseRequest, preferences: RecommendationPreferences? = nil) throws -> [Channel] {
+    /// A favorite does not change the lineup, its order, or any guide mappings.
+    /// Keep the immutable entries shared with readers of the previous directory.
+    public func withFavorites(_ ids: Set<String>) -> Self {
+        if favoriteIDs == ids { return self }
+        var copy = self
+        copy.favoriteIDs = ids
+        copy.favorites = Self.visibleFavorites(in: entries, ids: ids)
+        return copy
+    }
+
+    private static func visibleFavorites(in entries: [Entry], ids: Set<String>) -> [Channel] {
+        guard !ids.isEmpty else { return [] }
+        return entries.compactMap { !$0.hidden && ids.contains($0.channel.id) ? $0.channel : nil }
+    }
+
+    public func browse(_ request: ChannelBrowseRequest, preferences: RecommendationPreferences? = nil, matchingIDs: Set<String>? = nil) throws -> [Channel] {
         let query = Self.fold(request.query.trimmingCharacters(in: .whitespacesAndNewlines))
         var matches: [(channel: Channel, score: Int, position: Int)] = []
         for (position, entry) in entries.enumerated() {
             if position.isMultiple(of: 256) { try Task.checkCancellation() }
             guard (request.includeHidden || !entry.hidden), (!request.collapseVariants || entry.representative),
                   (!request.excludeInactive || !entry.inactive),
-                  (!request.favoritesOnly || entry.favorite), (request.category == "All" || entry.category == request.category),
+                  matchingIDs?.contains(entry.channel.id) != false,
+                  (!request.favoritesOnly || favoriteIDs.contains(entry.channel.id)), (request.category == "All" || entry.category == request.category),
                   (!request.sportsOnly || entry.category.localizedCaseInsensitiveContains("sport")),
                   (request.sport == nil || metadata[entry.channel.id]?.sport == request.sport),
                   (request.providerGroup == nil || providerLabels[entry.channel.id] == request.providerGroup),
@@ -130,10 +161,10 @@ public struct ChannelDirectory: Sendable {
                   (request.taxonomyPath == nil || taxonomyPath(for: entry.channel.id).starts(with: request.taxonomyPath!)),
                   request.audience.includes(language: entry.language, region: entry.region),
                   (query.isEmpty || entry.text.contains(query)) else { continue }
-            if request.preferredLanguagesOnly && !entry.favorite && !entry.language.isEmpty && !(preferences?.languages.contains(entry.language) ?? false) { continue }
+            if request.preferredLanguagesOnly && !favoriteIDs.contains(entry.channel.id) && !entry.language.isEmpty && !(preferences?.languages.contains(entry.language) ?? false) { continue }
             var score = 0
             if request.ranked, let preferences {
-                score = entry.favorite ? 1000 : 0
+                score = favoriteIDs.contains(entry.channel.id) ? 1000 : 0
                 if let index = preferences.languages.firstIndex(of: entry.language) { score += max(1, 20 - index) }
                 if preferences.regions.contains(entry.region) { score += 10 }
                 if preferences.interests.contains(entry.category) { score += 5 }
@@ -145,6 +176,29 @@ public struct ChannelDirectory: Sendable {
         try Task.checkCancellation()
         return matches.map(\.channel)
     }
+
+    /// A bounded channel picker. Use the pre-folded provider text, plus any
+    /// custom or assisted names. Never re-run cleanup across the catalog here.
+    public func matchingChannels(_ text: String, excluding playing: Set<String>,
+                                 names: [String: String] = [:], limit: Int = 50) throws -> [Channel] {
+        let query = Self.fold(text.trimmingCharacters(in: .whitespacesAndNewlines))
+        guard !query.isEmpty, limit > 0 else { return [] }
+        var matches: [Channel] = []
+        for (i, entry) in entries.enumerated() {
+            if i.isMultiple(of: 128) { try Task.checkCancellation() }
+            guard !entry.hidden, !playing.contains(entry.channel.id) else { continue }
+            let original = entry.channel.name
+            guard entry.text.contains(query) ||
+                    (original != entry.name && Self.fold(original).contains(query)) ||
+                    (!names.isEmpty && names[original].map { Self.fold($0).contains(query) } == true)
+            else { continue }
+            matches.append(entry.channel)
+            if matches.count == limit { break }
+        }
+        return matches
+    }
+
+    public var hiddenIDs: Set<String> { Set(entries.lazy.filter(\.hidden).map(\.channel.id)) }
 
     public var visibleNames: [(id: String, name: String)] { entries.filter { !$0.hidden }.map { ($0.channel.id, $0.name) } }
     public func categories(for channels: [Channel]) -> [String] { Array(Set(channels.compactMap { metadata[$0.id]?.category })).sorted() }
@@ -198,23 +252,50 @@ public struct ChannelDirectory: Sendable {
 }
 
 public struct PreparedCatalog: Sendable {
-    public let directory: ChannelDirectory
-    public let channelsByID: [String: Channel]
+    /// The channel data is independent of an XMLTV refresh. Keep just this
+    /// part, so an older guide and query index are free to leave memory.
+    public struct Lineup: Sendable {
+        fileprivate var directory: ChannelDirectory
+        fileprivate let channelsByID: [String: Channel]
+        fileprivate let playbackAlternatives: [String: [String]]
+        fileprivate let activeSources: Set<UUID>
+        fileprivate let metadataFingerprint: String
+        fileprivate let resolved: [String: ChannelMetadata]
+    }
+    public let lineup: Lineup
+    public var directory: ChannelDirectory { lineup.directory }
+    public var channelsByID: [String: Channel] { lineup.channelsByID }
     public let guide: [String: [GuideProgram]]
     public let guideIDs: [UUID: [String]]
     public let guideMappings: GuideMappingResolver
-    public let playbackAlternatives: [String: [String]]
+    public var playbackAlternatives: [String: [String]] { lineup.playbackAlternatives }
     public let query: CatalogQueryIndex
     /// Set when any stage was recomputed instead of reused; save it for next time.
     public let freshStages: PreparedStages?
 
-    public init(channels: [Channel], programs: [GuideProgram], activeSources: Set<UUID>, overrides: [String: Data], guideChannels: [GuideChannel] = [], stages: PreparedStages? = nil) throws {
+    public init(channels: [Channel], programs: [GuideProgram], activeSources: Set<UUID>, overrides: [String: Data], guideChannels: [GuideChannel] = [], stages: PreparedStages? = nil, derivedVariants: [String: [String]] = [:]) throws {
         let active = channels.filter { activeSources.contains($0.sourceID) }
         let metadataFingerprint = PreparedStages.metadataFingerprint(active)
         let reuseMetadata = stages?.metadataFingerprint == metadataFingerprint
         let resolved = try reuseMetadata ? stages?.metadata ?? [:] : PreparedStages.resolveMetadata(active)
-        directory = try ChannelDirectory(channels: active, overrides: overrides, resolvedMetadata: resolved)
-        channelsByID = Dictionary(uniqueKeysWithValues: directory.channels.map { ($0.id, $0) })
+        let directory = try ChannelDirectory(channels: active, overrides: overrides, resolvedMetadata: resolved, derivedVariants: derivedVariants)
+        let lineup = Lineup(directory: directory, channelsByID: Dictionary(uniqueKeysWithValues: directory.channels.map { ($0.id, $0) }),
+                            playbackAlternatives: PlaybackAlternatives.groups(directory.lineup), activeSources: activeSources,
+                            metadataFingerprint: metadataFingerprint, resolved: resolved)
+        try self.init(refreshingGuideFor: lineup, programs: programs, overrides: overrides, guideChannels: guideChannels, stages: stages)
+    }
+
+    /// Use only when sources, channel labels, ordering and grouping are unchanged.
+    /// Favorites and program listings may have changed in the meantime.
+    public init(refreshingGuideFor previous: Lineup, programs: [GuideProgram], overrides: [String: Data],
+                guideChannels: [GuideChannel] = [], stages: PreparedStages? = nil) throws {
+        try Task.checkCancellation()
+        var current = previous
+        current.directory = previous.directory.withFavorites(PersonalLedger.favoriteIDs(in: overrides))
+        self.lineup = current
+        let directory = current.directory, activeSources = current.activeSources
+        let metadataFingerprint = current.metadataFingerprint
+        let reuseMetadata = stages?.metadataFingerprint == metadataFingerprint
         var guide: [String: [GuideProgram]] = [:]
         var ids: [UUID: Set<String>] = [:]
         for (position, program) in programs.enumerated() where activeSources.contains(program.sourceID) {
@@ -232,10 +313,9 @@ public struct PreparedCatalog: Sendable {
         } else {
             guideMappings = try GuideMappingResolver(channels: directory.channels, guideIDs: self.guideIDs, guideChannels: guideChannels, metadata: directory.metadata)
         }
-        freshStages = reuseMetadata && reuseGuide ? nil : PreparedStages(metadataFingerprint: metadataFingerprint, metadata: resolved, guideFingerprint: guideFingerprint,
+        freshStages = reuseMetadata && reuseGuide ? nil : PreparedStages(metadataFingerprint: metadataFingerprint, metadata: current.resolved, guideFingerprint: guideFingerprint,
                                                                         guideMatches: guideMappings.matches, ambiguousGuideMatches: guideMappings.ambiguous)
-        playbackAlternatives = PlaybackAlternatives.groups(directory.lineup)
-        query = try CatalogQueryIndex(channels: directory.lineup, programs: programs, overrides: overrides, metadata: directory.metadata, guideMatches: guideMappings.matches)
+        query = try CatalogQueryIndex(channels: directory.lineup, programs: programs, overrides: overrides, metadata: directory.metadata, guideMatches: guideMappings.matches, foldedFeeds: directory.foldedFeeds)
     }
 }
 

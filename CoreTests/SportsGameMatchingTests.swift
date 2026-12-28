@@ -143,3 +143,135 @@ struct SportsGameMatchingTests {
         #expect(throws: SportsDataError.self) { try SportsDataIndex(catalog) }
     }
 }
+
+extension SportsGameMatchingTests {
+    private func listing(_ id: String, from offset: TimeInterval, duration: TimeInterval = 3 * 3600) -> GuideProgram {
+        GuideProgram(id: id, sourceID: source, guideID: id, title: "Cowboys at Packers", start: start + offset,
+                     end: start + offset + duration, categories: ["NFL"])
+    }
+    private func matches(_ programs: [GuideProgram], scheduled: [SportsGame]) throws -> GuideGameMatches {
+        var reference = try index().catalog
+        reference.games = scheduled
+        let channels = programs.map { Channel(id: $0.id, sourceID: source, name: "Sports \($0.id)", guideID: $0.guideID) }
+        return try CatalogQueryIndex(channels: channels, programs: programs).guideGames(reference: SportsDataIndex(reference), refreshed: [source: start], at: start - 3600)
+    }
+
+    @Test func staggeredNetworksContributeToOneScheduledGameInEitherOrder() throws {
+        let game = try #require(index().games["game"])
+        let programs = [listing("hd", from: -1800), listing("uhd", from: 0), listing("local", from: 1200)]
+        for order in [programs, programs.reversed().map { $0 }] {
+            let result = try matches(order, scheduled: [game])
+            #expect(result.index.orderedGames.map(\.id) == ["game"])
+            let links = result.links["game", default: []]
+            #expect(links.map(\.channelID) == ["hd", "local", "uhd"])
+            #expect(links.filter { $0.isValid(at: start) }.map(\.channelID) == ["hd", "uhd"])
+            #expect(result.index.games["game"]?.guideEnd == programs[2].end.timeIntervalSince1970)
+        }
+    }
+
+    @Test func overlappingGuideOnlyCoverageMergesButLaterGamesStaySeparate() throws {
+        let result = try matches([listing("one", from: -1800), listing("two", from: 600), listing("late", from: 4 * 3600)], scheduled: [])
+        #expect(result.index.games.count == 2)
+        let first = try #require(result.index.orderedGames.first)
+        #expect(result.links[first.id]?.map(\.channelID) == ["one", "two"])
+        let second = try #require(result.index.orderedGames.last)
+        #expect(result.links[second.id]?.map(\.channelID) == ["late"])
+    }
+
+    @Test func nearestScheduledStartWinsEvenWhenASecondGameIsListedFirst() throws {
+        let first = try #require(index().games["game"])
+        var second = first
+        second.id = "second"; second.timestamp += 2 * 3600
+        let result = try matches([listing("early", from: 0), listing("late", from: 7200)], scheduled: [second, first])
+        #expect(result.index.games.count == 2)
+        #expect(result.links["game"]?.map(\.channelID) == ["early"])
+        #expect(result.links["second"]?.map(\.channelID) == ["late"])
+    }
+
+    @Test func aListingEndingBeforeKickoffCannotBreakAllMatching() throws {
+        let game = try #require(index().games["game"])
+        let result = try matches([listing("preview", from: -3600, duration: 1200), listing("live", from: 0)], scheduled: [game])
+        #expect(result.links["game"]?.map(\.channelID) == ["live"])
+    }
+
+    @Test func foldedCopiesRemainGameChoicesButHiddenChannelsAreExcluded() throws {
+        let ids = ["hd", "uhd", "hidden"]
+        let channels = ids.map { Channel(id: $0, sourceID: source, name: "Sports \($0)", guideID: $0) }
+        var values = AIResults.variantOverrides([ids])
+        values["channel.hidden.hidden"] = try JSONEncoder().encode(true)
+        let prepared = try PreparedCatalog(channels: channels, programs: ids.map { listing($0, from: 0) }, activeSources: [source], overrides: values)
+        #expect(prepared.directory.lineup.count == 1)
+        #expect(prepared.query.channelCount == 1)
+        #expect(try prepared.query.search(.init(keywords: ["sports"], start: start, end: start + 60)).count == 1)
+        #expect(try prepared.query.coverage(at: start).channels == 1)
+        let result = try prepared.query.guideGames(reference: index(), refreshed: [source: start], at: start)
+        #expect(result.links["game"]?.map(\.channelID) == ["hd", "uhd"])
+    }
+
+    @Test func timedChannelWithNoGuideEndIsActuallyPlayable() throws {
+        let zone = try #require(TimeZone(secondsFromGMT: 0))
+        let formatter = DateFormatter(); formatter.timeZone = zone; formatter.dateFormat = "HH:mm"
+        let name = "NFL | Cowboys at Packers \(formatter.string(from: start))"
+        let query = try CatalogQueryIndex(channels: [Channel(id: "slot", sourceID: source, name: name)], programs: [])
+        let result = try query.guideGames(reference: index(), refreshed: [source: start], at: start, timeZone: zone)
+        let link = try #require(result.links["game"]?.first)
+        #expect(link.isValid(at: start + 300))
+        #expect(!link.isValid(at: start + 6 * 3600))
+    }
+}
+
+extension SportsGameMatchingTests {
+    @Test func providerClockUsesItsOwnTimeZoneAndHandlesAnHourWithoutMinutes() throws {
+        let kickoff = try Date("2026-12-28T01:00:00Z", strategy: .iso8601)
+        var reference = try index().catalog
+        reference.games[0].timestamp = kickoff.timeIntervalSince1970
+        let matcher = SportsGameMatcher(index: try SportsDataIndex(reference))
+        let zone = try #require(TimeZone(secondsFromGMT: 0))
+        for clock in ["8 PM ET", "8:00pm EST", "20:00 (ET)", "5 PM PT", "01:00 UTC"] {
+            let found = matcher.matchChannel(name: "Cowboys at Packers \(clock)", group: "NFL",
+                                             refreshed: kickoff, at: kickoff, timeZone: zone)
+            #expect(found?.id == "game", "\(clock) should point to the same kickoff")
+        }
+        #expect(matcher.matchChannel(name: "Cowboys at Packers 8 PM PT", group: "NFL",
+                                     refreshed: kickoff, at: kickoff, timeZone: zone) == nil)
+    }
+
+    @Test func ambiguousShortAliasesStillRequireTheCorrectLeague() throws {
+        var reference = try index().catalog
+        reference.teams[2].aliases = ["Giants"]
+        reference.teams[3].aliases = ["Cardinals"]
+        let sports = try SportsDataIndex(reference)
+        let parser = GuideGameParser(reference: sports)
+        #expect(parser.opponents(title: "Giants vs Cardinals", context: "MLB") == nil)
+        #expect(parser.opponents(title: "Giants vs Cardinals", context: "NFL")?.count == 2)
+        let matcher = SportsGameMatcher(index: sports)
+        #expect(matcher.match(title: "Giants vs Cardinals", context: "MLB", start: start, end: start + 3600) == nil)
+    }
+}
+
+extension SportsGameMatchingTests {
+    @Test func explicitRegionalListingOutranksAConflictingNetworkSchedule() throws {
+        var reference = try index().catalog
+        for offset in reference.games.indices { reference.games[offset].networks = ["FOX"] }
+        let channels = [Channel(id: "local", sourceID: source, name: "US | FOX HD", guideID: "local"),
+                        Channel(id: "national", sourceID: source, name: "FOX", guideID: "national")]
+        let overrides = ["channel.national.name": try JSONEncoder().encode("My Sunday station")]
+        let query = try CatalogQueryIndex(channels: channels, programs: [listing("local", from: 0)], overrides: overrides)
+        let result = try query.guideGames(reference: SportsDataIndex(reference), refreshed: [:], at: start)
+        #expect(result.links["game"]?.map(\.channelID) == ["local", "national"])
+        #expect(result.links["ambiguous"]?.map(\.channelID) == ["national"])
+    }
+
+    @Test func aShorterDisplayLabelPreservesTheOriginalGameTimeButNeverRestoresInactiveSlots() throws {
+        let zone = try #require(TimeZone(secondsFromGMT: 0))
+        let formatter = DateFormatter(); formatter.timeZone = zone; formatter.dateFormat = "HH:mm"
+        let label = "Cowboys at Packers \(formatter.string(from: start))"
+        let channels = [Channel(id: "good", sourceID: source, name: label, group: "NFL"),
+                        Channel(id: "empty", sourceID: source, name: "No event scheduled", group: "NFL")]
+        let overrides = ["channel.good.name": try JSONEncoder().encode("NFL game"),
+                         "channel.empty.name": try JSONEncoder().encode(label)]
+        let query = try CatalogQueryIndex(channels: channels, programs: [], overrides: overrides)
+        let result = try query.guideGames(reference: index(), refreshed: [source: start], at: start, timeZone: zone)
+        #expect(result.links["game"]?.map(\.channelID) == ["good"])
+    }
+}

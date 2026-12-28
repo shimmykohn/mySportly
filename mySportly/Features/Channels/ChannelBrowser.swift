@@ -19,13 +19,13 @@ struct BrowseTaskID: Hashable {
     private(set) var featuredCategories: [CategoryChannelGroup] = []
     private(set) var otherCategories: [CategoryChannelGroup] = []
 
-    func update(directory: ChannelDirectory?, request: ChannelBrowseRequest, preferences: RecommendationPreferences? = nil, matchingIDs: Set<String>? = nil, grouping: ChannelBrowseGrouping = .none, prepareHome: Bool = false) async {
+    func update(directory: ChannelDirectory?, request: ChannelBrowseRequest, preferences: RecommendationPreferences? = nil, matchingIDs: Set<String>? = nil, debounce: Bool = true, grouping: ChannelBrowseGrouping = .none, prepareHome: Bool = false) async {
         guard let directory else { channels = []; categories = []; sportsGroups = []; providerGroups = []; homeCategories = []; featuredCategories = []; otherCategories = []; ungroupedChannels = []; loading = true; return }
         loading = true
         do {
-            if !request.query.isEmpty { try await Task.sleep(for: .milliseconds(180)) }
+            if debounce && !request.query.isEmpty { try await Task.sleep(for: .milliseconds(180)) }
             let result = try await catalogWork {
-                let channels = try directory.browse(request, preferences: preferences).filter { matchingIDs?.contains($0.id) ?? true }
+                let channels = try directory.browse(request, preferences: preferences, matchingIDs: matchingIDs)
                 let sports = grouping == .sports ? try directory.groupedSports(in: channels) : (groups: [], remaining: channels)
                 let labels = grouping == .providerLabels ? try directory.groupedProviderLabels(in: channels) : (groups: [], remaining: sports.remaining)
                 let home = prepareHome ? try directory.homeCategories(in: channels, interests: preferences?.interests ?? []) : []

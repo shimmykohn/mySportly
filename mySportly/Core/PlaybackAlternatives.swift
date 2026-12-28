@@ -1,6 +1,29 @@
 import Foundation
 
 public enum PlaybackAlternatives {
+    /// An event slot in the visible lineup can itself represent several feeds.
+    /// Keep those copies reachable from every slot, including when playback
+    /// started on one of the folded copies. Respect explicit separations.
+    public static func choices(for id: String, events: [String: [String]],
+                               variants: (String) -> [String], separated: (String) -> Bool) -> [String] {
+        guard !separated(id) else { return [id] }
+        let copies = variants(id)
+        let event = events[id] ?? copies.lazy.compactMap { events[$0] }.first
+        var seen = Set<String>(), result: [String] = []
+        func add(_ member: String) {
+            if seen.insert(member).inserted && !separated(member) { result.append(member) }
+        }
+        if let event {
+            for slot in event where !separated(slot) {
+                add(slot)
+                for copy in variants(slot) { add(copy) }
+            }
+        }
+        for copy in copies { add(copy) }
+        add(id)
+        return result
+    }
+
     /// Match exact same-source event labels, preserving time, teams and language.
     /// Different numbered event slots are alternatives only when their complete
     /// event suffix agrees. Generic numbered channels never match each other.

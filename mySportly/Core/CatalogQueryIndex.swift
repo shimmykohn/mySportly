@@ -92,7 +92,6 @@ public struct CatalogQueryIndex: Sendable {
         let text: String
         let category: String
         let sports: Bool
-        let favorite: Bool
         let language: String
         let region: String
         let guide: GuideReference
@@ -100,61 +99,83 @@ public struct CatalogQueryIndex: Sendable {
         let automatic: Bool
     }
     private let entries: [Entry]
+    private var favoriteIDs: Set<String>
     private let programs: [GuideKey: [Program]]
     private let sportsSources: [GuideReference: [Int]]
-    public var channelCount: Int { entries.count }
+    public let channelCount: Int
+    private var lineup: ArraySlice<Entry> { entries.prefix(channelCount) }
 
     /// Channels arrive in the user's chosen order, already excluding hidden
     /// channels and collapsed variants. Overrides are a value snapshot, never a
     /// SwiftData context or Keychain credentials.
-    public init(channels: [Channel], programs: [GuideProgram], overrides: [String: Data] = [:], metadata: [String: ChannelMetadata] = [:], guideMatches: [String: GuideMatch] = [:]) throws {
+    public init(channels: [Channel], programs: [GuideProgram], overrides: [String: Data] = [:], metadata: [String: ChannelMetadata] = [:], guideMatches: [String: GuideMatch] = [:], foldedFeeds: [Channel] = []) throws {
+        channelCount = channels.count
         let decoder = JSONDecoder()
         func value<T: Decodable>(_ channel: Channel, _ field: String, _ fallback: T) -> T {
             guard let data = overrides["channel.\(channel.id).\(field)"] else { return fallback }
             return (try? decoder.decode(T.self, from: data)) ?? fallback
         }
         var entries: [Entry] = []
-        entries.reserveCapacity(channels.count)
+        entries.reserveCapacity(channels.count + foldedFeeds.count)
         var sources: [GuideReference: [Int]] = [:]
         var resolver = ChannelMetadataResolver()
         var guideKeys = Set<GuideKey>()
-        for (position, channel) in channels.enumerated() {
+        for (position, channel) in [channels, foldedFeeds].joined().enumerated() {
             if position.isMultiple(of: 256) { try Task.checkCancellation() }
             let custom = value(channel, "name", "")
             let name = custom.isEmpty ? channel.name : custom
             let details = metadata[channel.id] ?? resolver.resolve(channel)
             let category = value(channel, "category", details.category)
             let guide = GuideReference(key: GuideKey(source: channel.sourceID, id: value(channel, "guideID", guideMatches[channel.id]?.guideID ?? channel.guideID)), offset: value(channel, "guideOffset", 0))
-            let sports = Self.fold(category).contains("sport")
-            entries.append(Entry(channel: channel, name: name, text: Self.fold(name + " " + category + " " + channel.group), category: Self.fold(category), sports: sports,
-                favorite: value(channel, "favorite", false), language: LocalePreferences.languageCode(value(channel, "language", details.language)), region: LocalePreferences.regionCode(value(channel, "region", details.region)), guide: guide, inactive: ListingAvailability.isInactiveChannel(channel.name), automatic: guideMatches[channel.id] != nil && overrides["channel.\(channel.id).guideID"] == nil))
+            let foldedCategory = Self.fold(category)
+            entries.append(Entry(channel: channel, name: name, text: Self.fold(name + " " + category + " " + channel.group), category: foldedCategory, sports: foldedCategory.contains("sport"),
+                language: LocalePreferences.languageCode(value(channel, "language", details.language)), region: LocalePreferences.regionCode(value(channel, "region", details.region)), guide: guide, inactive: ListingAvailability.isInactiveChannel(channel.name), automatic: guideMatches[channel.id] != nil && overrides["channel.\(channel.id).guideID"] == nil))
             if !guide.key.id.isEmpty {
                 guideKeys.insert(guide.key)
                 sources[guide, default: []].append(position)
             }
         }
         var schedules: [GuideKey: [Program]] = [:]
+        // A guide repeats titles across channels and time slots. Bound the cache
+        // during construction and keep sports classification sensitive to categories.
+        var titles: [String: (folded: String, placeholder: Bool, categories: [String], sports: Bool)] = [:]
         for (position, program) in programs.enumerated() {
             if position.isMultiple(of: 256) { try Task.checkCancellation() }
             let key = GuideKey(source: program.sourceID, id: program.guideID)
             guard guideKeys.contains(key) else { continue }
-            schedules[key, default: []].append(Program(value: program, text: Self.fold(program.title), sports: program.isSports, placeholder: ListingAvailability.isPlaceholderProgram(program.title)))
+            let cached = titles[program.title]
+            let text = cached?.folded ?? Self.fold(program.title)
+            let placeholder = cached?.placeholder ?? ListingAvailability.isPlaceholderProgram(program.title)
+            let sports: Bool
+            if let cached, cached.categories == program.categories { sports = cached.sports }
+            else {
+                sports = program.isSports
+                if titles.count < 8192 { titles[program.title] = (text, placeholder, program.categories, sports) }
+            }
+            schedules[key, default: []].append(Program(value: program, text: text, sports: sports, placeholder: placeholder))
         }
         for key in schedules.keys {
             try Task.checkCancellation()
             schedules[key]?.sort { $0.value.start == $1.value.start ? $0.value.id < $1.value.id : $0.value.start < $1.value.start }
         }
         self.entries = entries; self.programs = schedules; self.sportsSources = sources
+        self.favoriteIDs = PersonalLedger.favoriteIDs(in: overrides)
+    }
+
+    public func withFavorites(_ ids: Set<String>) -> Self {
+        var copy = self
+        copy.favoriteIDs = ids
+        return copy
     }
 
     public func search(_ request: CatalogSearchRequest) throws -> [CatalogMatch] {
         let keywords = request.keywords.map(Self.fold).filter { !$0.isEmpty }
         var windows: [GuideReference: [Program]] = [:]
         var matches: [CatalogMatch] = []
-        for (position, entry) in entries.enumerated() {
+        for (position, entry) in lineup.enumerated() {
             if position.isMultiple(of: 128) { try Task.checkCancellation() }
             guard request.audience.includes(language: entry.language, region: entry.region) else { continue }
-            if request.favoritesOnly && !entry.favorite { continue }
+            if request.favoritesOnly && !favoriteIDs.contains(entry.channel.id) { continue }
             if !request.language.isEmpty && entry.language != request.language { continue }
             let schedule: [Program]
             if let cached = windows[entry.guide] { schedule = cached }
@@ -180,7 +201,7 @@ public struct CatalogQueryIndex: Sendable {
         var unique: [String: (event: SportsEvent, order: Int)] = [:]
         for (guide, candidates) in sportsSources {
             try Task.checkCancellation()
-            let eligible = candidates.filter { !entries[$0].inactive && audience.includes(language: entries[$0].language, region: entries[$0].region) }
+            let eligible = candidates.filter { $0 < channelCount && !entries[$0].inactive && audience.includes(language: entries[$0].language, region: entries[$0].region) }
             guard let first = eligible.first else { continue }
             let sports = eligible.first { entries[$0].sports }
             for program in window(guide, start: date, end: until ?? date.addingTimeInterval(48 * 3600)) {
@@ -209,7 +230,7 @@ public struct CatalogQueryIndex: Sendable {
             else if item.event.program.start > date { result.upcoming.append(item.event) }
         }
         if followedOnly && includeUnscheduledChannels {
-            for (position, entry) in entries.enumerated() {
+            for (position, entry) in lineup.enumerated() {
                 if position.isMultiple(of: 256) { try Task.checkCancellation() }
                 guard !entry.inactive, audience.includes(language: entry.language, region: entry.region),
                       window(entry.guide, start: date, end: date + 48 * 3600).allSatisfy(\.placeholder) else { continue }
@@ -233,7 +254,7 @@ public struct CatalogQueryIndex: Sendable {
             if a.name != b.name { return a.name < b.name }
             return a.id < b.id
         }
-        for (position, entry) in entries.enumerated() {
+        for (position, entry) in lineup.enumerated() {
             if position.isMultiple(of: 128) { try Task.checkCancellation() }
             guard !entry.inactive, audience.includes(language: entry.language, region: entry.region) else { continue }
             let schedule: [Program]
@@ -244,7 +265,7 @@ public struct CatalogQueryIndex: Sendable {
             }
             guard let program = schedule.first(where: { !$0.placeholder }), shifted(program.value, by: entry.guide.offset).isLive(at: date) else { continue }
             var reasons: [String] = []
-            if entry.favorite { reasons.append("One of your favorites") }
+            if favoriteIDs.contains(entry.channel.id) { reasons.append("One of your favorites") }
             if preferences.languages.contains(entry.language) { reasons.append("Preferred language") }
             if preferences.regions.contains(entry.region) { reasons.append("Preferred region") }
             if interests.contains(where: { entry.category.contains($0) }) { reasons.append("Matches your interests") }
@@ -268,27 +289,28 @@ public struct CatalogQueryIndex: Sendable {
 
     /// Matchup-looking sports listings in the next `GameDetection.horizon`
     /// that local parsing can't resolve, one per title and summary.
-    public func unresolvedGameListings(reference: SportsDataIndex, at date: Date, known: Set<String>) throws -> [GameListing] {
+    public func unresolvedGameListings(reference: SportsDataIndex, at date: Date, known: Set<String>, audience: ChannelAudience = .init()) throws -> [GameListing] {
         let parser = GuideGameParser(reference: reference)
         var result: [String: GameListing] = [:]
         for (guide, positions) in sportsSources {
             try Task.checkCancellation()
-            let eligible = positions.filter { !entries[$0].inactive }
-            guard let first = eligible.first else { continue }
+            guard let first = positions.first(where: { !entries[$0].inactive && audience.includes(language: entries[$0].language, region: entries[$0].region) }) else { continue }
             let entry = entries[first]
             for program in window(guide, start: date, end: date + GameDetection.horizon) where !program.placeholder {
                 let value = shifted(program.value, by: guide.offset)
-                guard value.end > date, value.end.timeIntervalSince(value.start) <= 8 * 3600, !SportsGameMatcher.isReplayOrStudio(value.title) else { continue }
+                guard program.sports || entry.sports, value.end > date, value.end.timeIntervalSince(value.start) <= 8 * 3600,
+                      GuideGameParser.mightBeMatch(value.title) || GuideGameParser.mightBeMatch(value.summary),
+                      !SportsGameMatcher.isReplayOrStudio(value.title) else { continue }
+                let context = value.categories.joined(separator: " ") + " " + entry.channel.group + " " + entry.name
+                // Only sports listings: "Live at Five" isn't a matchup.
+                guard CatalogPass.maySend(value.title), CatalogPass.maySend(value.summary), CatalogPass.maySend(context),
+                      parser.opponents(title: value.title, context: context) == nil,
+                      parser.opponents(title: value.summary, context: value.title + " " + context) == nil else { continue }
+                var candidates = parser.candidates(title: value.title, context: context)
+                if candidates.isEmpty { candidates = parser.candidates(title: value.summary, context: value.title + " " + context) }
+                guard !candidates.isEmpty else { continue }
                 let key = GameDetection.key(title: value.title, summary: value.summary)
                 guard result[key] == nil, !known.contains(key) else { continue }
-                let context = value.categories.joined(separator: " ") + " " + entry.channel.group + " " + entry.name
-                let sports = program.sports || entry.sports
-                // Only sports listings: "Live at Five" isn't a matchup.
-                guard sports, parser.opponents(title: value.title, context: context) == nil,
-                      !sports || parser.opponents(title: value.summary, context: value.title + " " + context) == nil else { continue }
-                var candidates = parser.candidates(title: value.title, context: context)
-                if candidates.isEmpty, sports { candidates = parser.candidates(title: value.summary, context: value.title + " " + context) }
-                guard !candidates.isEmpty else { continue }
                 result[key] = GameListing(key: key, title: value.title, summary: String(value.summary.prefix(400)), context: entry.name + " · " + entry.channel.group,
                                           candidates: candidates, end: value.end)
             }
@@ -314,100 +336,115 @@ public struct CatalogQueryIndex: Sendable {
             let entry = entries[first]
             for program in window(guide, start: date, end: date + 7 * 86400) where !program.placeholder {
                 let value = shifted(program.value, by: guide.offset)
+                let isSports = program.sports || entry.sports
                 guard value.end > value.start, value.end.timeIntervalSince(value.start) <= 8 * 3600,
+                      GuideGameParser.mightBeMatch(value.title) ||
+                      (isSports && (!detected.isEmpty || GuideGameParser.mightBeMatch(value.summary))),
                       !SportsGameMatcher.isReplayOrStudio(value.title) else { continue }
                 let context = value.categories.joined(separator: " ") + " " + entry.channel.group + " " + entry.name
                 // Generic titles such as "NFL Football" often put the matchup
                 // in the description. Only use it for a sports listing.
                 let teams = parser.opponents(title: value.title, context: context) ??
                     ((program.sports || entry.sports) ? parser.opponents(title: value.summary, context: value.title + " " + context) : nil) ??
-                    detected[GameDetection.key(title: value.title, summary: value.summary)].flatMap { ids -> [SportsTeam]? in
+                    (detected.isEmpty ? nil : detected[GameDetection.key(title: value.title, summary: value.summary)]).flatMap { ids -> [SportsTeam]? in
                         let found = ids.compactMap { reference.teams[$0] }
-                        return found.count == 2 && found[0].leagueID == found[1].leagueID ? found : nil
+                        return found.count == 2 && found[0].id != found[1].id && found[0].leagueID == found[1].leagueID ? found.sorted { $0.id < $1.id } : nil
                     }
                 guard let teams else { continue }
                 let pair = teams.map(\.id).joined(separator: "|")
                 byOpponents[pair, default: []].append(Listing(program: value, teams: teams, positions: eligible))
             }
         }
-        var games: [SportsGame] = [], links: [String: [String: SportsFeedLink]] = [:]
+        // Assign each listing independently, rather than letting the first
+        // channel claim a scheduled game and strand the rest as duplicate games.
+        let schedule = SportsBroadcastSchedule(reference.orderedGames, at: date)
+        var games = schedule.games
+        var links: [String: [String: SportsFeedLink]] = [:]
         for (pair, listings) in byOpponents {
             try Task.checkCancellation()
             let ordered = listings.sorted { $0.program.start == $1.program.start ? $0.program.id < $1.program.id : $0.program.start < $1.program.start }
             var current: SportsGame?
             for listing in ordered {
                 let program = listing.program
-                // Broadcasts within 15 minutes share a game. A later doubleheader
-                // gets its own identity and cannot inherit the earlier feeds.
-                if current == nil || program.start.timeIntervalSince(current!.start) > 15 * 60 {
-                    if let current { games.append(current) }
-                    let id = "guide." + StableID.hash(pair + "|" + String(Int(program.start.timeIntervalSince1970 / 60)))
-                    current = SportsGame(id: id, leagueID: listing.teams[0].leagueID, homeID: listing.teams[0].id, awayID: listing.teams[1].id,
-                        timestamp: program.start.timeIntervalSince1970, guideEnd: program.end.timeIntervalSince1970)
+                let id: String
+                if let match = schedule.match(pair: pair, program: program) {
+                    id = match.id
+                } else if let previous = current, previous.overlapsBroadcast(program) {
+                    id = previous.id
+                } else {
+                    id = "guide." + StableID.hash(pair + "|" + String(Int(program.start.timeIntervalSince1970 / 60)))
+                    games[id] = SportsGame(id: id, leagueID: listing.teams[0].leagueID, homeID: listing.teams[0].id, awayID: listing.teams[1].id,
+                                          timestamp: program.start.timeIntervalSince1970)
                 }
-                guard var game = current else { continue }
-                game.guideEnd = max(game.guideEnd ?? 0, program.end.timeIntervalSince1970); current = game
+                guard var game = games[id] else { continue }
+                game.guideEnd = max(game.guideEnd ?? program.end.timeIntervalSince1970, program.end.timeIntervalSince1970)
+                games[id] = game
+                if schedule.games[id] == nil { current = game }
                 for position in listing.positions {
                     let channel = entries[position].channel
-                    links[game.id, default: [:]][channel.id] = SportsFeedLink(gameID: game.id, channelID: channel.id,
-                        programID: program.sourceID.uuidString + "|" + program.id, validFrom: program.start, validUntil: program.end, evidence: "TV guide")
+                    let old = links[id]?[channel.id]
+                    links[id, default: [:]][channel.id] = SportsFeedLink(gameID: id, channelID: channel.id,
+                        programID: old?.programID ?? program.sourceID.uuidString + "|" + program.id,
+                        validFrom: min(old?.validFrom ?? program.start, program.start),
+                        validUntil: max(old?.validUntil ?? program.end, program.end), evidence: "TV guide")
                 }
             }
-            if let current { games.append(current) }
         }
-        // Scheduled games (ESPN): a guide game for the same two teams within
-        // three hours takes the schedule's identity, status and networks, and
-        // games the guide doesn't list stay, for network feeds and team pages.
-        let scheduled = reference.catalog.games.filter { $0.start > date - 8 * 3600 && $0.start < date + 7 * 86400 }
-        var merged: [SportsGame] = [], claimed = Set<String>()
-        for game in games {
-            let pair = Set([game.homeID, game.awayID])
-            guard let match = scheduled.first(where: { !claimed.contains($0.id) && Set([$0.homeID, $0.awayID]) == pair && abs($0.timestamp - game.timestamp) <= 3 * 3600 }) else {
-                merged.append(game); continue
-            }
-            claimed.insert(match.id)
-            var adopted = match; adopted.guideEnd = game.guideEnd
-            merged.append(adopted)
-            for (channelID, link) in links.removeValue(forKey: game.id) ?? [:] {
-                var moved = link; moved.gameID = match.id
-                links[match.id, default: [:]][channelID] = moved
-            }
-        }
-        merged += scheduled.filter { !claimed.contains($0.id) }
+        let merged = games.values.sorted { $0.id < $1.id }
         // A game's TV networks ("CBS", "ESPN2") are feeds too: lineup channels
         // with exactly that name, from shortly before the start.
-        let networkNames = Set(merged.flatMap { $0.networks ?? [] }.map(SportsNetworks.key))
+        let networkNames = Set(merged.flatMap { $0.networks ?? [] }.map(SportsNetworks.key).filter { !$0.isEmpty })
         var byNetwork: [String: [Int]] = [:]
+        var guideCoverage: [String: [SportsFeedLink]] = [:]
         if !networkNames.isEmpty {
+            for group in links.values {
+                for link in group.values { guideCoverage[link.channelID, default: []].append(link) }
+            }
             for (position, entry) in entries.enumerated() where !entry.inactive {
-                if position.isMultiple(of: 512) { try Task.checkCancellation() }
+                if position.isMultiple(of: 256) { try Task.checkCancellation() }
                 let key = SportsNetworks.key(entry.name)
                 if networkNames.contains(key) { byNetwork[key, default: []].append(position) }
+                else if entry.channel.name != entry.name {
+                    let original = SportsNetworks.key(entry.channel.name)
+                    if networkNames.contains(original) { byNetwork[original, default: []].append(position) }
+                }
             }
         }
         for game in merged where game.status != .finished && game.status != .cancelled {
             for network in game.networks ?? [] {
                 for position in byNetwork[SportsNetworks.key(network)] ?? [] {
                     let channel = entries[position].channel
-                    guard links[game.id]?[channel.id] == nil else { continue }
+                    // Regional affiliates can carry different simultaneous games.
+                    // The affiliate's actual listing outranks the league network.
+                    guard links[game.id]?[channel.id] == nil,
+                          guideCoverage[channel.id]?.contains(where: {
+                              $0.gameID != game.id && $0.isValid(at: game.start + 15 * 60)
+                          }) != true else { continue }
                     let end = game.guideEnd.map(Date.init(timeIntervalSince1970:)) ?? game.start + 4 * 3600
                     links[game.id, default: [:]][channel.id] = SportsFeedLink(gameID: game.id, channelID: channel.id, programID: nil,
                         validFrom: game.start - 30 * 60, validUntil: end, evidence: "TV network")
                 }
             }
         }
-        games = merged
-        var catalog = reference.catalog; catalog.games = games
+        var catalog = reference.catalog; catalog.games = merged
         let index = try SportsDataIndex(catalog), matcher = SportsGameMatcher(index: index)
         for (position, entry) in entries.enumerated() {
             if position.isMultiple(of: 128) { try Task.checkCancellation() }
-            guard let game = matcher.matchChannel(name: entry.name, group: entry.channel.group, refreshed: refreshed[entry.channel.sourceID], at: date, timeZone: timeZone),
+            guard !entry.inactive, let game = timedGame(entry, matcher: matcher, refreshed: refreshed, date: date, timeZone: timeZone),
                   links[game.id]?[entry.channel.id] == nil,
                   window(entry.guide, start: game.start, end: game.start + 60).allSatisfy(\.placeholder) else { continue }
             links[game.id, default: [:]][entry.channel.id] = SportsFeedLink(gameID: game.id, channelID: entry.channel.id, programID: nil,
-                validFrom: game.start, validUntil: min(game.start + 5 * 3600, Date(timeIntervalSince1970: game.guideEnd ?? 0)), evidence: "Channel name and guide time")
+                validFrom: game.start, validUntil: min(game.start + 5 * 3600, game.guideEnd.map(Date.init(timeIntervalSince1970:)) ?? .distantFuture), evidence: "Channel name and guide time")
         }
         return GuideGameMatches(index: index, links: links.mapValues { $0.values.sorted { $0.channelID < $1.channelID } })
+    }
+
+    private func timedGame(_ entry: Entry, matcher: SportsGameMatcher, refreshed: [UUID: Date], date: Date, timeZone: TimeZone) -> SportsGame? {
+        func match(_ name: String) -> SportsGame? {
+            matcher.matchChannel(name: name, group: entry.channel.group, refreshed: refreshed[entry.channel.sourceID], at: date, timeZone: timeZone)
+        }
+        // A shorter display name can omit the provider's start time.
+        return match(entry.name) ?? (entry.name != entry.channel.name ? match(entry.channel.name) : nil)
     }
 
     public func gameFeeds(index: SportsDataIndex, refreshed: [UUID: Date], at date: Date, timeZone: TimeZone = .current) throws -> [String: [SportsFeedLink]] {
@@ -433,7 +470,7 @@ public struct CatalogQueryIndex: Sendable {
         }
         for (position, entry) in entries.enumerated() {
             if position.isMultiple(of: 128) { try Task.checkCancellation() }
-            guard let game = matcher.matchChannel(name: entry.name, group: entry.channel.group, refreshed: refreshed[entry.channel.sourceID], at: date, timeZone: timeZone),
+            guard !entry.inactive, let game = timedGame(entry, matcher: matcher, refreshed: refreshed, date: date, timeZone: timeZone),
                   links[game.id]?[entry.channel.id] == nil else { continue }
             // An explicit, conflicting guide is stronger than a reusable channel name.
             let actual = window(entry.guide, start: game.start, end: game.start + 60).filter { !$0.placeholder }
@@ -447,7 +484,7 @@ public struct CatalogQueryIndex: Sendable {
     public func coverage(at date: Date, audience: ChannelAudience = .init()) throws -> GuideCoverage {
         var result = GuideCoverage()
         var status: [GuideReference: (matched: Bool, live: Bool, future: Bool)] = [:]
-        for (position, entry) in entries.enumerated() {
+        for (position, entry) in lineup.enumerated() {
             if position.isMultiple(of: 256) { try Task.checkCancellation() }
             guard audience.includes(language: entry.language, region: entry.region) else { continue }
             result.channels += 1
@@ -472,12 +509,13 @@ public struct CatalogQueryIndex: Sendable {
     public func channelsWithListings(from start: Date, to end: Date) throws -> Set<String> {
         var status: [GuideReference: Bool] = [:]
         var result = Set<String>()
-        for (position, entry) in entries.enumerated() {
+        for (position, entry) in lineup.enumerated() {
             if position.isMultiple(of: 256) { try Task.checkCancellation() }
             let hasListings: Bool
             if let cached = status[entry.guide] { hasListings = cached }
             else {
-                hasListings = !window(entry.guide, start: start, end: end).isEmpty
+                let offset = Double(entry.guide.offset) * 60
+                hasListings = programs[entry.guide.key]?.contains { !$0.placeholder && $0.value.end > start - offset && $0.value.start < end - offset } == true
                 status[entry.guide] = hasListings
             }
             if hasListings { result.insert(entry.channel.id) }
@@ -500,8 +538,8 @@ public struct CatalogQueryIndex: Sendable {
 
 /// Detached CPU work must follow the owning view's cancellation. Otherwise each
 /// keystroke leaves an obsolete full-catalog query running in the background.
-public func catalogWork<T: Sendable>(_ operation: @escaping @Sendable () throws -> T) async throws -> T {
-    let worker = Task.detached(priority: .userInitiated, operation: operation)
+public func catalogWork<T: Sendable>(_ operation: @escaping @Sendable () throws -> T, priority: TaskPriority = .userInitiated) async throws -> T {
+    let worker = Task.detached(priority: priority, operation: operation)
     return try await withTaskCancellationHandler {
         try Task.checkCancellation()
         return try await worker.value

@@ -45,7 +45,7 @@ actor ESPNRepository {
 
     /// Brings the copy up to date: every league's teams weekly, followed
     /// teams' seasons daily, and the next three days of followed leagues
-    /// (today every 30 minutes). Six requests at a time; a failed feed keeps
+    /// (today every 30 minutes). Four requests at a time; a failed feed keeps
     /// its saved copy.
     func refresh(_ start: ESPNSnapshot, teams followed: [(ESPN.League, String)], leagues: Set<ESPN.League>, at date: Date) async -> ESPNSnapshot? {
         enum Feed: Sendable { case teams(ESPN.League), day(ESPN.League, Date), season(ESPN.League, String) }
@@ -63,9 +63,7 @@ actor ESPNRepository {
             }
         }
         guard !feeds.isEmpty else { return nil }
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.urlCache = nil; configuration.httpCookieStorage = nil; configuration.timeoutIntervalForRequest = 20
-        let session = URLSession(configuration: configuration)
+        let session = BoundedHTTP.makeSession(timeout: 20, resource: 45, connections: 4)
         defer { session.finishTasksAndInvalidate() }
         var snapshot = start
         await withTaskGroup(of: (String, Feed, Data?).self) { group in
@@ -73,12 +71,13 @@ actor ESPNRepository {
             func add() {
                 let (key, feed, url) = feeds[next]; next += 1
                 group.addTask {
-                    guard let (data, response) = try? await session.data(from: url), (response as? HTTPURLResponse)?.statusCode == 200 else { return (key, feed, nil) }
+                    let data = try? await BoundedHTTP.data(for: URLRequest(url: url), session: session, limit: 16 * 1024 * 1024)
                     return (key, feed, data)
                 }
             }
-            while next < min(6, feeds.count) { add() }
+            while next < min(4, feeds.count) { add() }
             while let (key, feed, data) = await group.next() {
+                if Task.isCancelled { group.cancelAll(); break }
                 if next < feeds.count { add() }
                 guard let data else { continue }
                 switch feed {
@@ -92,6 +91,7 @@ actor ESPNRepository {
                 }
             }
         }
+        guard snapshot.fetched != start.fetched else { return nil }
         snapshot.prune(at: date)
         save(snapshot)
         return snapshot
@@ -111,6 +111,9 @@ actor ESPNRepository {
     @ObservationIgnored private var base = SportsCatalog()
     @ObservationIgnored private var snapshot = ESPNSnapshot()
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
+    @ObservationIgnored private var queuedFollows: HomeFollows?
+    @ObservationIgnored private var currentFollows: HomeFollows?
+    @ObservationIgnored private var readyToRefresh = false
     @ObservationIgnored var onUpdate: (() -> Void)?
     var updated: Date? { reference.catalog.fetchedAt > 0 ? Date(timeIntervalSince1970: reference.catalog.fetchedAt) : nil }
     func load() async {
@@ -120,10 +123,13 @@ actor ESPNRepository {
             let result = try await repository.load(referenceURL: url)
             base = result.catalog
             snapshot = await espn.load()
-            let combined = (try? SportsDataIndex(snapshot.catalog(over: base))) ?? result
+            let cached = snapshot
+            let combined = (try? await catalogWork { try SportsDataIndex(cached.catalog(over: result.catalog)) }) ?? result
             reference = combined; index = combined; metadataRevision += 1; revision += 1
             if url == nil { message = "Team artwork is unavailable in this build. Your TV guide still works." }
+            readyToRefresh = true
             onUpdate?()
+            if let queuedFollows { self.queuedFollows = nil; refresh(follows: queuedFollows) }
         } catch { message = "The saved sports directory could not be opened. Your TV guide still works." }
     }
     func showGuideGames(_ index: SportsDataIndex) { self.index = index; revision += 1 }
@@ -131,21 +137,44 @@ actor ESPNRepository {
     /// Fetches what's due from ESPN for these follows (names, as the follow
     /// model keys them) and lays it over the directory.
     func refresh(follows: HomeFollows) {
-        guard loaded, refreshTask == nil else { return }
-        let teams: [(ESPN.League, String)] = reference.catalog.teams.compactMap { team in
-            guard follows.teamIDs.contains(team.libraryItem.id), let league = ESPN.league(id: team.leagueID) else { return nil }
-            return (league, String(team.id.dropFirst(league.id.count + 1)))
+        guard readyToRefresh, refreshTask == nil else {
+            queuedFollows = follows == currentFollows ? nil : follows
+            return
         }
-        var leagues = Set(teams.map(\.0))
-        for league in ESPN.leagues where follows.leagueIDs.contains(SportsLibraryItem(name: league.name, kind: .league).id) { leagues.insert(league) }
-        let start = snapshot, espn = espn
+        let start = snapshot, espn = espn, reference = reference, base = base
+        currentFollows = follows
         refreshTask = Task { [weak self] in
-            defer { self?.refreshTask = nil }
-            guard let updated = await espn.refresh(start, teams: teams, leagues: leagues, at: .now), let self else { return }
+            defer {
+                if let self {
+                    self.refreshTask = nil; self.currentFollows = nil
+                    if let next = self.queuedFollows {
+                        self.queuedFollows = nil
+                        self.refresh(follows: next)
+                    }
+                }
+            }
+            guard let plan = try? await catalogWork({
+                let teams: [(ESPN.League, String)] = reference.catalog.teams.compactMap { team in
+                    guard !follows.teamIDs.isEmpty, let league = ESPN.league(id: team.leagueID),
+                          team.id.hasPrefix(league.id + "."), follows.teamIDs.contains(team.libraryItem.id) else { return nil }
+                    return (league, String(team.id.dropFirst(league.id.count + 1)))
+                }
+                var leagues = Set(teams.map(\.0))
+                for league in ESPN.leagues where follows.leagueIDs.contains(SportsLibraryItem(name: league.name, kind: .league).id) {
+                    leagues.insert(league)
+                }
+                return (teams, leagues)
+            }, priority: .utility),
+                  let updated = await espn.refresh(start, teams: plan.0, leagues: plan.1, at: .now),
+                  let combined = try? await catalogWork({ try SportsDataIndex(updated.catalog(over: base)) }, priority: .utility),
+                  let self, !Task.isCancelled else { return }
             self.snapshot = updated
-            guard let combined = try? SportsDataIndex(updated.catalog(over: self.base)) else { return }
             self.reference = combined; self.metadataRevision += 1; self.revision += 1
             self.onUpdate?()
+            // A first directory fetch can provide the team IDs needed for schedules.
+            if self.queuedFollows == nil, !follows.teamIDs.isEmpty, updated.teams.keys.count > start.teams.keys.count {
+                self.queuedFollows = follows
+            }
         }
     }
     #if DEBUG
