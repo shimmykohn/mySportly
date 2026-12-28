@@ -16,8 +16,8 @@ public enum CatalogPass {
     /// Bumped when the title prompt changes enough to ask every title again.
     public static let titleVersion = 2
     public static let chunkSize = 300
-    /// Requests in flight at once; well inside Luna's rate limits.
-    public static let parallel = 12
+    /// Leave headroom for guide refresh, artwork and interactive searches.
+    public static let parallel = 3
     /// The genres a title can get; anything else is ignored.
     public static let genres = ["Action", "Adventure", "Animation", "Anime", "Comedy", "Crime", "Documentary", "Drama", "Family",
                                 "Fantasy", "Horror", "Kids", "Music", "Mystery", "Reality", "Romance", "Sci-Fi", "Sports",
@@ -119,14 +119,14 @@ public enum CatalogPass {
               let text = contents.first(where: { $0.type == "output_text" })?.text,
               let payload = try? JSONDecoder().decode(Payload.self, from: Data(text.utf8)) else { throw DecisionsFailure.invalidResponse }
         var result: [String: PassAnswer] = [:]
-        for entry in payload.rows where rows.indices.contains(entry.n - 1) {
+        for entry in payload.rows where entry.n > 0 && entry.n <= rows.count {
             let row = rows[entry.n - 1]
             guard result[row.key] == nil else { continue }
             let name = NameCleaning.validate(raw: row.name, proposed: entry.name)
             // A name with no word of its line means the answer drifted to another line.
             if name == nil, !NameCleaning.sharesWord(row.name, entry.name) { continue }
             var answer = PassAnswer(name: name)
-            if let same = entry.same, same != entry.n, rows.indices.contains(same - 1) { answer.same = rows[same - 1].key }
+            if let same = entry.same, same != entry.n, same > 0, same <= rows.count { answer.same = rows[same - 1].key }
             if kind == .titles, let genre = entry.genre, genres.contains(genre) { answer.genre = genre }
             if kind == .channels {
                 if let category = entry.category, (0...categoryCount).contains(category) { answer.category = category }
@@ -267,14 +267,34 @@ extension CatalogPass {
     /// still to be sorted. Their possible copies come along, so duplicates are
     /// judged side by side. Only the viewer's regions and languages are sent.
     public static func channelRows(_ channels: [Channel], groups: CatalogGroupIndex, audience: ChannelAudience,
-                                   asked: Set<String>, pendingGroups: Set<String>, limit: Int) -> [PassRow] {
+                                   asked: Set<String>, pendingGroups: Set<String>, limit: Int,
+                                   ambiguousFeeds: Set<String>? = nil, hidden: Set<String> = []) -> [PassRow] {
+        channelPlan(channels, groups: groups, audience: audience, asked: asked, pendingGroups: pendingGroups,
+                    limit: limit, ambiguousFeeds: ambiguousFeeds, hidden: hidden).rows
+    }
+
+    /// Report a truncated batch explicitly. A short final batch should not
+    /// cause a second scan of every channel, listing and movie on the device.
+    public static func channelPlan(_ channels: [Channel], groups: CatalogGroupIndex, audience: ChannelAudience,
+                                   asked: Set<String>, pendingGroups: Set<String>, limit: Int,
+                                   ambiguousFeeds: Set<String>? = nil, hidden: Set<String> = [],
+                                   clusters: [String: String] = [:]) -> (rows: [PassRow], hasMore: Bool) {
+        guard limit > 0 else { return ([], false) }
         var lineup: [(channel: Channel, group: CatalogNameGroup, cluster: String)] = [], wanted = Set<String>()
-        for channel in channels {
-            guard let id = groups.channelGroup[channel.id], let group = groups.byID[id],
-                  audience.includes(language: group.language, region: group.region) else { continue }
-            let cluster = FeedMerging.looseKey(channel)
+        for (offset, channel) in channels.enumerated() {
+            if offset.isMultiple(of: 128), Task.isCancelled { return ([], false) }
+            guard !hidden.contains(channel.id), let id = groups.channelGroup[channel.id], let group = groups.byID[id],
+                  audience.includes(language: group.language, region: group.region),
+                  maySend(channel.name), maySend(channel.group) else { continue }
+            if ambiguousFeeds != nil && ListingAvailability.isInactiveChannel(channel.name) { continue }
+            let cluster = clusters[channel.id] ?? FeedMerging.looseKey(channel)
             lineup.append((channel, group, cluster))
-            if pendingGroups.contains(id) || !asked.contains(channel.name) { wanted.insert(cluster) }
+            // nil is the optional full pass. In assisted mode, use local names
+            // and categories unless there is a concrete ambiguity to resolve.
+            if pendingGroups.contains(id) || ambiguousFeeds?.contains(channel.id) == true ||
+                (!asked.contains(channel.name) && (ambiguousFeeds == nil || NameCleaning.needsModel(NameCleaning.local(channel.name)))) {
+                wanted.insert(cluster)
+            }
         }
         var seen = Set<String>(), rows: [PassRow] = []
         for entry in lineup where wanted.contains(entry.cluster) {
@@ -284,11 +304,11 @@ extension CatalogPass {
             rows.append(PassRow(key: key, name: entry.channel.name, context: [entry.channel.group, edition], cluster: entry.cluster))
         }
         rows.sort { ($0.cluster, $0.context[0], $0.name) < ($1.cluster, $1.context[0], $1.name) }
-        guard rows.count > limit else { return rows }
+        guard rows.count > limit else { return (rows, false) }
         // Stop at a cluster boundary so no copies are split across runs.
         var end = limit
         while end > 0, rows[end - 1].cluster == rows[end].cluster { end -= 1 }
-        return Array(rows.prefix(end > 0 ? end : limit))
+        return (Array(rows.prefix(end > 0 ? end : limit)), true)
     }
 
     /// Each channel's answered category, by channel ID.
@@ -311,12 +331,28 @@ extension CatalogPass {
         return result
     }
 
+    /// Provider fields occasionally contain a playback address instead of a label.
+    private static let privateField = try! NSRegularExpression(
+        pattern: #"(?i)(?:\b(?:username|user|password|passwd|pass|token|access_token|api[_-]?key|authorization)\s*[:=]|\b(?:sk-|apikey_)[a-z0-9_-]{8,}|\bbearer\s+[a-z0-9._-]{8,})"#)
+
+    static func maySend(_ value: String) -> Bool {
+        guard !value.contains("://") else { return false }
+        guard value.contains("=") || value.contains(":") || value.contains("-") || value.contains("_") ||
+              value.localizedCaseInsensitiveContains("bearer") else { return true }
+        return privateField.firstMatch(in: value, range: NSRange(value.startIndex..., in: value)) == nil
+    }
+
     /// Movie and show titles not yet asked, likely copies next to each other.
-    public static func titleRows(movies: [String], shows: [String], asked: Set<String>, limit: Int) -> [PassRow] {
+    public static func titleRows(movies: [String], shows: [String], asked: Set<String>, limit: Int, assisted: Bool = false) -> [PassRow] {
+        guard limit > 0 else { return [] }
         var seen = asked, rows: [PassRow] = []
         for (titles, type) in [(movies, "Movie"), (shows, "Show")] {
-            for raw in titles where seen.insert(raw).inserted {
-                rows.append(PassRow(key: raw, name: raw, context: [type], cluster: VODTitle.clean(raw).title.lowercased()))
+            for (index, raw) in titles.enumerated() {
+                if index.isMultiple(of: 128), Task.isCancelled { return [] }
+                guard seen.insert(raw).inserted, maySend(raw) else { continue }
+                let cleaned = VODTitle.clean(raw).title
+                guard !assisted || NameCleaning.needsModel(cleaned) else { continue }
+                rows.append(PassRow(key: raw, name: raw, context: [type], cluster: cleaned.lowercased()))
             }
         }
         rows.sort { ($0.cluster, $0.name) < ($1.cluster, $1.name) }

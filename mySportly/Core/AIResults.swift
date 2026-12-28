@@ -52,8 +52,8 @@ public struct AIResults: Codable, Equatable, Sendable {
 
     /// What the jobs found, for Settings → OpenAI.
     public var summary: AIActivitySummary {
-        AIActivitySummary(gamesFound: detectedGames.count, listingsChecked: games.count,
-                          feedsCombined: mergedPairs.count, pairsChecked: merges.count,
+        AIActivitySummary(gamesFound: games.values.count { !$0.teams.isEmpty }, listingsChecked: games.count,
+                          feedsCombined: merges.values.count { $0.same }, pairsChecked: merges.count,
                           namesTidied: names.filter { $0.key != $0.value }.count + (vodNames ?? [:]).count,
                           namesChecked: namesAsked.count + (vodNamesAsked ?? []).count,
                           lastRun: lastRun.map(Date.init(timeIntervalSince1970:)))
@@ -86,10 +86,19 @@ public struct AIResults: Codable, Equatable, Sendable {
     /// Names the model changed beyond what local rules do, as (provider
     /// name, shown name), for Settings to show what AI did.
     public func examples(limit: Int = 6) -> [(before: String, after: String)] {
-        let changed = names.filter { $0.value != NameCleaning.local($0.key) && $0.value != $0.key }
-        let titles = (vodNames ?? [:]).filter { $0.value != VODTitle.clean($0.key).title }
-        return (changed.sorted { $0.key < $1.key }.prefix(limit) + titles.sorted { $0.key < $1.key }.prefix(max(0, limit - changed.count)))
-            .map { (before: $0.key, after: $0.value) }
+        guard limit > 0 else { return [] }
+        var examples: [(before: String, after: String)] = []
+        for raw in names.keys.sorted() {
+            guard let after = names[raw], raw != after, after != NameCleaning.local(raw) else { continue }
+            examples.append((raw, after))
+            if examples.count == limit { return examples }
+        }
+        for raw in (vodNames ?? [:]).keys.sorted() {
+            guard let after = vodNames?[raw], names[raw] == nil, after != VODTitle.clean(raw).title else { continue }
+            examples.append((raw, after))
+            if examples.count == limit { break }
+        }
+        return examples
     }
 
     /// The display name: the model's answer, else local rules.

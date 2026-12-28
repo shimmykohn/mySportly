@@ -136,6 +136,8 @@ public struct DecisionsClient: Sendable {
 /// One authenticated POST with brief retries on rate limits and server errors.
 /// Ephemeral sessions never persist authenticated responses.
 enum OpenAIHTTP {
+    private static let session = BoundedHTTP.makeSession(timeout: 300, resource: 330)
+
     static func post(_ url: URL, key: String, body: Data, timeout: TimeInterval) async throws -> Data {
         guard !key.isEmpty else { throw DecisionsFailure.credentials }
         var request = URLRequest(url: url)
@@ -143,17 +145,14 @@ enum OpenAIHTTP {
         request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = body
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.urlCache = nil; configuration.httpCookieStorage = nil
-        let session = URLSession(configuration: configuration)
-        defer { session.invalidateAndCancel() }
-        for attempt in 0...2 {
+        let attempts = timeout <= 5 ? 1 : 3
+        for attempt in 0..<attempts {
             try Task.checkCancellation()
             let (data, response) = try await session.data(for: request)
             guard let http = response as? HTTPURLResponse else { throw DecisionsFailure.unavailable }
             if http.statusCode == 200 { return data }
             if http.statusCode == 401 || http.statusCode == 403 { throw DecisionsFailure.credentials }
-            if [429, 500, 502, 503].contains(http.statusCode), attempt < 2 {
+            if [429, 500, 502, 503].contains(http.statusCode), attempt + 1 < attempts {
                 let delay = min(10, max(Double(1 << attempt), Double(http.value(forHTTPHeaderField: "Retry-After") ?? "") ?? 0))
                 try await Task.sleep(for: .seconds(delay)); continue
             }
