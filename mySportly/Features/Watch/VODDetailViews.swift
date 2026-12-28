@@ -10,36 +10,32 @@ struct MovieDetailView: View {
     /// TMDB's recommendations and the collection's other parts, from the library.
     @State private var similar: [Movie] = []
     @State private var collection: LibraryShelf<Movie>?
+    /// The copy chosen in the language menu; nil is the one the shelf shows.
+    @State private var versionID: String?
+    /// Another movie of the series, chosen in the series menu.
+    @State private var openMovie: Movie?
 
     var body: some View {
-        let progress = store.progressItem(for: movie)
+        let options = [movie] + store.vod.versions(of: movie)
+        // Prequels and sequels: TMDB's collection when there is one, else the titles.
+        let franchise = collection.map { ([movie] + $0.items).sorted { ($0.year ?? Int.max, $0.title) < ($1.year ?? Int.max, $1.title) } }
+            ?? store.vod.franchise(of: movie)
+        let current = options.first { $0.id == versionID } ?? movie
+        let progress = store.progressItem(for: current)
         let duration = detail?.duration ?? (progress.duration > 0 ? progress.duration : nil)
         ScrollView {
             VODHero(artwork: movie.poster, backdrop: detail?.backdrop, tmdb: tmdb, title: movie.title,
                     facts: [(movie.year ?? detail?.year).map(String.init), duration?.watchDuration, detail?.genre.nonEmpty, tmdb?.certification,
                             tmdb?.ratingText ?? movie.rating.map { "★ \($0.formatted(.number.precision(.fractionLength(1))))" }])
             VStack(alignment: .leading, spacing: 20) {
-                PlayRow(progress: progress) { store.play(movie) } fromStart: { store.play(movie, fromStart: true) }
-                HStack(spacing: 10) {
-                    WatchLaterButton(item: WatchLaterItem(movie))
-                    if let trailer = tmdb?.trailerURL { TrailerButton(url: trailer) }
-                }
+                PlayRow(progress: progress, watchLater: WatchLaterItem(movie)) { store.play(current) } fromStart: { store.play(current, fromStart: true) }
+                SecondaryRow(trailer: tmdb?.trailerURL, options: options, selection: $versionID,
+                             franchise: franchise, currentMovieID: movie.id) { openMovie = $0 }
                 if let plot = detail?.plot.nonEmpty ?? tmdb?.overview.nonEmpty { Text(plot).font(.body) }
                 if let director = detail?.director.nonEmpty { LabeledContent("Director", value: director).font(.subheadline) }
                 // TMDB's cast row takes the place of the provider's list.
                 if tmdb?.cast.isEmpty != false, let cast = detail?.cast.nonEmpty {
                     LabeledContent("Cast") { Text(cast).multilineTextAlignment(.trailing) }.font(.subheadline)
-                }
-                let versions = store.vod.versions(of: movie)
-                if !versions.isEmpty {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("Other Versions").font(.headline)
-                        ForEach(versions) { version in
-                            Button { store.play(version) } label: { Label(version.rawTitle, systemImage: "play.circle") }
-                                .contextMenu { MovieMenu(movie: version) }
-                        }
-                    }
-                    .accessibilityIdentifier("movie-versions")
                 }
             }
             .padding()
@@ -56,6 +52,7 @@ struct MovieDetailView: View {
         }
         .ignoresSafeArea(edges: .top)
         .toolbarBackgroundVisibility(.hidden, for: .navigationBar)
+        .navigationDestination(item: $openMovie) { MovieDetailView(movie: $0) }
         .task(id: store.tmdbEnabled) { await load() }
     }
 
@@ -92,8 +89,14 @@ struct SeriesDetailView: View {
     @State private var tmdb: TMDBTitle?
     /// TMDB's recommendations, from the library.
     @State private var similar: [Series] = []
+    /// The copy chosen in the language menu; nil is the one the shelf shows.
+    @State private var versionID: String?
+    /// The copy `detail` belongs to.
+    @State private var detailFor: String?
 
     var body: some View {
+        let options = [self.show] + store.vod.versions(of: self.show)
+        let show = options.first { $0.id == versionID } ?? self.show
         let progress = store.watchProgress
         let upNext = detail.flatMap { ContinueWatching.upNext(in: $0, progress: progress) }
         ScrollView {
@@ -103,25 +106,14 @@ struct SeriesDetailView: View {
             VStack(alignment: .leading, spacing: 20) {
                 if let upNext, let detail {
                     let item = store.progressItem(for: upNext, of: show)
-                    PlayRow(progress: item, label: upNext.code) { store.play(upNext, of: show, in: detail) } fromStart: {
+                    PlayRow(progress: item, label: upNext.code, watchLater: WatchLaterItem(self.show)) { store.play(upNext, of: show, in: detail) } fromStart: {
                         store.play(upNext, of: show, in: detail, fromStart: true)
                     }
+                } else {
+                    WatchLaterButton(item: WatchLaterItem(self.show))
                 }
-                HStack(spacing: 10) {
-                    WatchLaterButton(item: WatchLaterItem(show))
-                    if let trailer = tmdb?.trailerURL { TrailerButton(url: trailer) }
-                }
+                SecondaryRow(trailer: tmdb?.trailerURL, options: options, selection: $versionID)
                 if let plot = show.plot.nonEmpty ?? tmdb?.overview.nonEmpty { Text(plot).font(.body) }
-                let versions = store.vod.versions(of: show)
-                if !versions.isEmpty {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("Other Versions").font(.headline)
-                        ForEach(versions) { version in
-                            NavigationLink { SeriesDetailView(show: version) } label: { Label(version.rawTitle, systemImage: "rectangle.stack") }
-                        }
-                    }
-                    .accessibilityIdentifier("show-versions")
-                }
                 if let detail, !detail.seasons.isEmpty {
                     let current = detail.seasons.first { $0.number == season } ?? detail.seasons[0]
                     Picker("Season", selection: Binding(get: { current.number }, set: { season = $0 })) {
@@ -153,11 +145,14 @@ struct SeriesDetailView: View {
         }
         .ignoresSafeArea(edges: .top)
         .toolbarBackgroundVisibility(.hidden, for: .navigationBar)
-        .task(id: store.tmdbEnabled) {
+        .task(id: "\(store.tmdbEnabled)|\(versionID ?? "")") {
+            // Another language's copy has its own seasons and episodes.
+            let show = ([self.show] + store.vod.versions(of: self.show)).first { $0.id == versionID } ?? self.show
+            if detailFor != nil, detailFor != show.id { detail = nil; tmdb = nil; loading = true; season = 0 }
             if tmdb == nil, let saved = await store.savedTMDBTitle(show.id, kind: .tv), !Task.isCancelled { tmdb = saved }
             let loaded = await store.vod.detail(for: show, provider: store.provider, demo: store.demo)
             guard !Task.isCancelled else { return }
-            detail = loaded
+            detail = loaded; detailFor = show.id
             loading = false
             if let loaded, season == 0 {
                 season = ContinueWatching.upNext(in: loaded, progress: store.watchProgress)?.season ?? loaded.seasons.first?.number ?? 0
@@ -279,13 +274,15 @@ private struct LibraryShelf<Item> {
     let items: [Item]
 }
 
-/// Play (or Resume, with the time left), the watched mark and Download on
-/// one line. Once watched, Play shrinks to its icon and the mark reads "Watched".
+/// Play (or Resume, with the time left), the watched mark, Download and the
+/// Watch Later bookmark on one line. Once watched, Play shrinks to its icon and the mark reads "Watched".
 /// Long-press Play to start over or play in Infuse or VLC.
 private struct PlayRow: View {
     @Environment(AppStore.self) private var store
     let progress: WatchProgress
     var label: String?
+    /// The bookmark at the end of the row.
+    var watchLater: WatchLaterItem?
     let play: () -> Void
     let fromStart: () -> Void
 
@@ -304,6 +301,7 @@ private struct PlayRow: View {
                 .accessibilityHint("Marks it as unwatched")
                 .accessibilityIdentifier("vod-watched")
                 DownloadButton(item: progress)
+                if let watchLater { WatchLaterButton(item: watchLater) }
             } else {
                 let resuming = progress.resumePosition != nil
                 Button(action: play) {
@@ -326,6 +324,7 @@ private struct PlayRow: View {
                     .buttonStyle(.glass).buttonBorderShape(.circle)
                     .accessibilityIdentifier("vod-watched")
                 DownloadButton(item: progress)
+                if let watchLater { WatchLaterButton(item: watchLater) }
             }
         }
         .font(.headline)
@@ -337,6 +336,70 @@ private struct PlayRow: View {
             Button("Play from Beginning", systemImage: "arrow.counterclockwise", action: fromStart)
         }
         ExternalPlayItems(item: progress)
+    }
+}
+
+/// The second line under Play: the trailer; when the title comes in more
+/// than one language or quality, a menu to choose which copy plays; and for
+/// a movie with prequels or sequels, a menu to open another one.
+private struct SecondaryRow<Item: VODItem & RawTitled>: View {
+    @Environment(AppStore.self) private var store
+    let trailer: URL?
+    let options: [Item]
+    @Binding var selection: String?
+    var franchise: [Movie] = []
+    var currentMovieID: String?
+    var open: (Movie) -> Void = { _ in }
+
+    var body: some View {
+        if trailer != nil || options.count > 1 || franchise.count > 1 {
+            HStack(spacing: 10) {
+                if let trailer { TrailerButton(url: trailer) }
+                if franchise.count > 1, let index = franchise.firstIndex(where: { $0.id == currentMovieID }) {
+                    Menu {
+                        Picker("Series", selection: Binding(get: { franchise[index].id }, set: { id in
+                            if let movie = franchise.first(where: { $0.id == id }), id != currentMovieID { open(movie) }
+                        })) {
+                            ForEach(franchise) { movie in
+                                Text([movie.title, movie.year.map(String.init)].compactMap { $0 }.joined(separator: " · ")).tag(movie.id)
+                            }
+                        }
+                    } label: {
+                        Label("\(index + 1) of \(franchise.count)", systemImage: "film.stack").lineLimit(1)
+                    }
+                    .buttonStyle(.glass)
+                    .controlSize(.large)
+                    .font(.headline)
+                    .accessibilityLabel("Series, part \(index + 1) of \(franchise.count)")
+                    .accessibilityHint("Opens another movie in this series")
+                    .accessibilityIdentifier("vod-series")
+                }
+                if options.count > 1 {
+                    let current = options.first { $0.id == selection } ?? options[0]
+                    Menu {
+                        Picker("Language", selection: Binding(get: { current.id }, set: { selection = $0 == options[0].id ? nil : $0 })) {
+                            ForEach(options) { Text(name($0)).tag($0.id) }
+                        }
+                    } label: {
+                        Label(name(current), systemImage: "globe").lineLimit(1)
+                    }
+                    .buttonStyle(.glass)
+                    .controlSize(.large)
+                    .font(.headline)
+                    .accessibilityLabel("Language, \(name(current))")
+                    .accessibilityIdentifier("vod-language")
+                }
+            }
+        }
+    }
+
+    /// "French"; with two copies in one language, the provider's title tells them apart.
+    private func name(_ item: Item) -> String {
+        let code = store.vod.language(of: item.id)
+        guard !code.isEmpty else { return item.rawTitle }
+        let language = VODLanguage.name(code)
+        let shared = options.filter { store.vod.language(of: $0.id) == code }.count > 1
+        return shared ? "\(language) · \(item.rawTitle)" : language
     }
 }
 

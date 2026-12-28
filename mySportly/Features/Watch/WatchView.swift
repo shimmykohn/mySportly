@@ -7,10 +7,9 @@ struct WatchView: View {
     @State private var shelf = Shelf.movies
     @State private var filter = VODFilter()
     @State private var filtered = Filtered()
-    @State private var decades: [Int] = []
 
     /// Filter results, worked out off the main thread: catalogs can be large.
-    struct Filtered { var movies: [Movie] = []; var shows: [Series] = []; var ready = false }
+    struct Filtered: Sendable { var movies: [Movie] = []; var shows: [Series] = []; var ready = false }
     private struct FilterKey: Equatable { let filter: VODFilter; let shelf: Shelf; let revision: Int; let watched: Set<String> }
 
     var body: some View {
@@ -43,18 +42,19 @@ struct WatchView: View {
             ToolbarItem(placement: .topBarTrailing) { filterMenu(library) }
         }
         .refreshable { await store.loadVOD(force: true) }
-        .task { await store.loadVOD() }
+        .task(id: store.personal.sourceRevision) { await store.loadVOD() }
         .task(id: store.vodLanguages) { await library.setLanguages(store.vodLanguages) }
         .onChange(of: shelf) { _, _ in filter.category = nil; filter.decade = nil }
         .task(id: FilterKey(filter: filter, shelf: shelf, revision: library.revision, watched: watched)) {
             let filter = filter, movieRows = library.movieRows, seriesRows = library.seriesRows, shelf = shelf, genres = library.genres
-            let result = await Task.detached(priority: .userInitiated) {
+            filtered = Filtered()
+            guard filter.isActive else { return }
+            guard let result = try? await catalogWork({
                 shelf == .movies
-                    ? (Filtered(movies: filter.isActive ? filter.apply(movieRows, watched: watched, genres: genres) : [], ready: true), VODFilter.decades(movieRows.flatMap(\.items)))
-                    : (Filtered(shows: filter.isActive ? filter.apply(seriesRows, watched: watched, genres: genres) : [], ready: true), VODFilter.decades(seriesRows.flatMap(\.items)))
-            }.value
-            guard !Task.isCancelled else { return }
-            (filtered, decades) = result
+                    ? Filtered(movies: filter.apply(movieRows, watched: watched, genres: genres), ready: true)
+                    : Filtered(shows: filter.apply(seriesRows, watched: watched, genres: genres), ready: true)
+            }), !Task.isCancelled else { return }
+            filtered = result
         }
         .accessibilityIdentifier("watch-root")
     }
@@ -67,6 +67,7 @@ struct WatchView: View {
     }
 
     private func filterMenu(_ library: VODLibrary) -> some View {
+        let decades = shelf == .movies ? library.movieDecades : library.seriesDecades
         let languages = store.vodLanguages
         let mine = languages.preferred.map(VODLanguage.name).formatted(.list(type: .and))
         return Menu {
@@ -400,7 +401,7 @@ struct Poster: View {
         Rectangle().fill(.fill.tertiary)
             .aspectRatio(ratio, contentMode: .fit)
             .overlay {
-                AsyncImage(url: url) { phase in
+                ArtworkImage(url: url, pixels: 480) { phase in
                     if let image = phase.image { image.resizable().scaledToFill() }
                     else {
                         VStack(spacing: 6) {

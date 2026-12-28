@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// "Watch Later" on a movie or show page.
+/// The Watch Later bookmark on a movie or show page, beside Play.
 struct WatchLaterButton: View {
     @Environment(AppStore.self) private var store
     let item: WatchLaterItem
@@ -10,7 +10,8 @@ struct WatchLaterButton: View {
         Button(saved ? "In Watch Later" : "Watch Later", systemImage: saved ? "bookmark.fill" : "bookmark") {
             store.toggleWatchLater(item)
         }
-        .buttonStyle(.glass)
+        .labelStyle(.iconOnly)
+        .buttonStyle(.glass).buttonBorderShape(.circle)
         .controlSize(.large)
         .font(.headline)
         .contentTransition(.symbolEffect(.replace))
