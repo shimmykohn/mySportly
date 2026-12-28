@@ -39,16 +39,17 @@ extension AppStore {
 }
 
 extension AppStore {
-    /// Live and next-7-day games for a team or league that have a feed in the lineup.
     /// A team's season from the schedule, upcoming games first, whether or
     /// not the lineup carries them.
     func season(for team: SportsLibraryItem) -> [SportsGame] {
         let index = sportsData.reference, now = clock
-        let ids = Set(index.catalog.teams.filter { $0.libraryItem.id == team.id }.map(\.id))
+        let ids = index.gameIDs(for: team)
         guard !ids.isEmpty else { return [] }
-        return index.orderedGames.filter { (ids.contains($0.homeID) || ids.contains($0.awayID)) && $0.start > now - 4 * 3600 && $0.status != .cancelled }
+        return index.orderedGames.filter { ids.contains($0.id) && $0.start > now - 4 * 3600 && $0.status != .cancelled }
     }
 
+    /// Team and league pages can show matches outside the default lineup.
+    /// The game page makes those feeds an explicit choice.
     func upcomingGames(for item: SportsLibraryItem) -> [HomeGame] {
         let date = clock
         return homeSports.games.compactMap { game -> HomeGame? in
@@ -57,7 +58,7 @@ extension AppStore {
                 ? [game.homeID, game.awayID].contains { homeSports.teams[$0]?.libraryItem.id == item.id }
                 : homeSports.leagues[game.leagueID]?.libraryItem.id == item.id
             guard matches else { return nil }
-            let count = feeds(for: game.id).count
+            let count = feedCount(for: game.id, includeOtherLineups: true)
             return count > 0 ? HomeGame(game: game, state: state, feedCount: count) : nil
         }
         .sorted { $0.state != $1.state ? $0.state == .live : $0.game.start < $1.game.start }

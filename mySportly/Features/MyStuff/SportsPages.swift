@@ -3,6 +3,7 @@ import SwiftUI
 struct TeamPage: View {
     @Environment(AppStore.self) private var store
     let team: SportsLibraryItem
+    @State private var selectedGame: String?
 
     var body: some View {
         let games = store.upcomingGames(for: team)
@@ -25,16 +26,18 @@ struct TeamPage: View {
                         .accessibilityIdentifier("team-notify")
                 }
             }
-            GameListSection(games: games)
-            SeasonSection(team: team)
+            GameListSection(games: games) { selectedGame = $0 }
+            SeasonSection(team: team, shown: Set(games.map(\.id)))
         }
         .navigationTitle(team.name).navigationBarTitleDisplayMode(.inline)
+        .navigationDestination(item: $selectedGame) { SportsGameView(gameID: $0) }
     }
 }
 
 struct LeaguePage: View {
     @Environment(AppStore.self) private var store
     let league: SportsLibraryItem
+    @State private var selectedGame: String?
 
     var body: some View {
         let games = store.upcomingGames(for: league)
@@ -49,7 +52,7 @@ struct LeaguePage: View {
                 .frame(maxWidth: .infinity)
                 .listRowBackground(Color.clear)
             }
-            GameListSection(games: games)
+            GameListSection(games: games) { selectedGame = $0 }
             if !teams.isEmpty {
                 Section("Teams") {
                     ForEach(teams) { team in
@@ -62,19 +65,21 @@ struct LeaguePage: View {
             }
         }
         .navigationTitle(league.name).navigationBarTitleDisplayMode(.inline)
+        .navigationDestination(item: $selectedGame) { SportsGameView(gameID: $0) }
     }
 }
 
 /// Upcoming games on the user's channels, or one line saying there are none.
 struct GameListSection: View {
     let games: [HomeGame]
+    let openDetails: (String) -> Void
     var body: some View {
         Section("Games") {
             if games.isEmpty {
                 Text("No games on your channels this week.").foregroundStyle(.secondary)
             } else {
                 ScrollView(.horizontal) {
-                    LazyHStack(spacing: 14) { ForEach(games) { HomeGameCard(game: $0) } }
+                    LazyHStack(spacing: 14) { ForEach(games) { HomeGameCard(game: $0, openDetails: openDetails) } }
                         .padding(.vertical, 4)
                 }
                 .scrollIndicators(.hidden)
@@ -89,9 +94,10 @@ struct GameListSection: View {
 struct SeasonSection: View {
     @Environment(AppStore.self) private var store
     let team: SportsLibraryItem
+    let shown: Set<String>
 
     var body: some View {
-        let games = store.season(for: team)
+        let games = store.season(for: team).filter { !shown.contains($0.id) }
         if !games.isEmpty {
             Section("Schedule") {
                 ForEach(games.prefix(40)) { SeasonRow(game: $0, team: team) }
@@ -110,7 +116,7 @@ private struct SeasonRow: View {
         let teams = store.sportsData.reference.teams
         let home = teams[game.homeID]?.libraryItem.id == team.id
         let opponent = teams[home ? game.awayID : game.homeID]
-        let watchable = !store.feeds(for: game.id, playableOnly: true).isEmpty
+        let watchable = store.canPlayGame(game)
         HStack(spacing: 12) {
             SportsLogo(url: opponent?.logo, size: 32)
             VStack(alignment: .leading, spacing: 2) {

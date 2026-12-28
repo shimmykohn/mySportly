@@ -36,7 +36,7 @@ struct SportsGameRow: View {
                         else { Text(game.start, format: .dateTime.hour().minute()) }
                     } else { Text(game.start, format: .dateTime.weekday(.abbreviated).hour().minute()) }
                     Spacer()
-                    let count = store.feeds(for: game.id).count
+                    let count = store.feedCount(for: game.id)
                     if count > 0 { Label("\(count)", systemImage: "play.tv").accessibilityLabel("\(count) matching streams") }
                 }.font(.caption).foregroundStyle(.secondary)
             }
@@ -61,37 +61,48 @@ struct SportsGameView: View {
                     if game.status == .cancelled { Text("Cancelled") }
                     if store.demo { Text("Sample game · plays Apple’s public test video").font(.caption).foregroundStyle(.secondary) }
                 }
-                let feeds = store.feeds(for: game.id)
-                let available = store.feeds(for: game.id, playableOnly: true)
+                let feeds = store.feeds(for: game.id, includeOtherLineups: true)
+                let available = store.availableFeedIDs(for: game)
+                let labels = store.streamLabels(feeds)
+                let lineup = feeds.filter { store.isInLineup($0) }
+                let others = feeds.dropFirst(lineup.count)
+                let automatic = lineup.contains { available.contains($0.id) }
                 Section {
                     Picker("Stream", selection: $selectedFeed) {
                         Text("Automatic").tag("")
-                        ForEach(feeds) { channel in Text(store.name(channel)).tag(channel.id) }
+                        ForEach(feeds) { channel in Text(labels[channel.id] ?? channel.name).tag(channel.id) }
                     }.pickerStyle(.menu).accessibilityIdentifier("game-stream-picker")
                     Button("Watch", systemImage: "play.fill") {
                         store.watchGame(game, feed: feeds.first { $0.id == selectedFeed })
-                    }.disabled(available.isEmpty || (!selectedFeed.isEmpty && !available.contains { $0.id == selectedFeed })).accessibilityIdentifier("watch-sports-game")
+                    }.disabled(selectedFeed.isEmpty ? !automatic : !available.contains(selectedFeed)).accessibilityIdentifier("watch-sports-game")
                     if store.matchingGames { ProgressView("Matching your streams…") }
                     else if feeds.isEmpty { Text("No matching stream in your lineup yet. Refresh your TV guide or check All Channels.").foregroundStyle(.secondary) }
                     else if available.isEmpty { Text(game.start > store.clock ? "Matching streams will be available at the guide time." : "The scheduled guide time has passed. This does not confirm that the game or stream has ended.").foregroundStyle(.secondary) }
-                } header: { Text("Watch") } footer: { Text("Automatic uses your saved stream when available. Each choice opens one stream.") }
-                if !feeds.isEmpty {
-                    Section("Matching Streams") {
-                        ForEach(feeds) { channel in
-                            Button { selectedFeed = channel.id; store.watchGame(game, feed: channel) } label: {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(store.name(channel)).foregroundStyle(.primary)
-                                    Text(streamDescription(channel)).font(.caption).foregroundStyle(.secondary)
-                                }
-                            }.disabled(!available.contains { $0.id == channel.id })
-                        }
-                    }
-                }
+                    else if !automatic && selectedFeed.isEmpty { Text("Choose a stream from outside your lineup below.").foregroundStyle(.secondary) }
+                } header: { Text("Watch") } footer: { Text("Automatic uses your saved stream when available in your lineup. Once playing, the stream only changes when you choose another one.") }
+                streamSection("Matching Streams", feeds: lineup, game: game, labels: labels, available: available)
+                streamSection("Outside Your Lineup", feeds: Array(others), game: game, labels: labels, available: available)
             } else { ContentUnavailableView("Game Unavailable", systemImage: "calendar", description: Text("This game is no longer in the saved schedule.")) }
         }
         .navigationTitle("Game").navigationBarTitleDisplayMode(.inline)
     }
-    private func streamDescription(_ channel: Channel) -> String {
-        [store.sources.first { $0.id == channel.sourceID }?.name ?? "", Locale.current.localizedString(forLanguageCode: store.language(channel)) ?? store.language(channel), channel.quality.isEmpty || channel.quality == "Auto" ? "" : "\(channel.quality) · provider label"].filter { !$0.isEmpty }.joined(separator: " · ")
+    @ViewBuilder private func streamSection(_ title: String, feeds: [Channel], game: SportsGame,
+                                            labels: [String: String], available: Set<String>) -> some View {
+        if !feeds.isEmpty {
+            Section(title) {
+                ForEach(feeds) { channel in
+                    Button { selectedFeed = channel.id; store.watchGame(game, feed: channel) } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(labels[channel.id] ?? channel.name).foregroundStyle(.primary)
+                            let language = store.language(channel), region = store.region(channel)
+                            let details = [Locale.current.localizedString(forLanguageCode: language) ?? language,
+                                           Locale.current.localizedString(forRegionCode: region) ?? region]
+                                .filter { !$0.isEmpty }.joined(separator: " · ")
+                            if !details.isEmpty { Text(details).font(.caption).foregroundStyle(.secondary) }
+                        }
+                    }.disabled(!available.contains(channel.id))
+                }
+            }
+        }
     }
 }

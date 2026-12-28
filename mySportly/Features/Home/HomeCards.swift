@@ -3,23 +3,46 @@ import SwiftUI
 struct HomeGameCard: View {
     @Environment(AppStore.self) private var store
     let game: HomeGame
+    var openDetails: ((String) -> Void)?
+
+    private func showStreams() {
+        if let openDetails { openDetails(game.id) }
+        else { store.homeDestination = .game(game.id) }
+    }
 
     var body: some View {
         let teams = store.homeSports.teams
         let away = teams[game.game.awayID], home = teams[game.game.homeID]
+        let canPlay = game.state == .live && store.canPlayGame(game.game)
+        let count = store.feedCount(for: game.id, includeOtherLineups: true)
+        let showPicker = canPlay && count > 1
         Group {
-            if game.state == .live {
-                Button { store.watchGame(game.game, source: "game.\(game.id)") } label: { card(away: away, home: home) }
-                    .playerSource("game.\(game.id)")
+            if canPlay {
+                Button { store.watchGame(game.game, source: "game.\(game.id)") } label: {
+                    card(away: away, home: home, showsPicker: showPicker)
+                }
+                .playerSource("game.\(game.id)")
             } else {
                 NavigationLink { SportsGameView(gameID: game.id) } label: { card(away: away, home: home) }
             }
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier("home-game-\(game.id)")
+        .overlay(alignment: .bottomTrailing) {
+            if showPicker {
+                Button(action: showStreams) {
+                    Image(systemName: "antenna.radiowaves.left.and.right")
+                        .font(.callout.weight(.semibold)).frame(width: 44, height: 44).contentShape(.rect)
+                }
+                .buttonStyle(.plain).foregroundStyle(.tint)
+                .padding(.trailing, 5).padding(.bottom, 9)
+                .accessibilityLabel("Choose from \(count) streams")
+                .accessibilityIdentifier("game-streams-\(game.id)")
+            }
+        }
         .contextMenu {
-            if game.state == .live { Button("Watch", systemImage: "play") { store.watchGame(game.game) } }
-            Button("Game Details", systemImage: "info.circle") { store.homeDestination = .game(game.id) }
+            if canPlay { Button("Watch", systemImage: "play") { store.watchGame(game.game) } }
+            Button("Game Details", systemImage: "info.circle", action: showStreams)
             ForEach([away, home].compactMap { $0 }) { team in
                 let following = store.isFollowing(team)
                 Button("\(following ? "Unfollow" : "Follow") \(team.libraryItem.name)", systemImage: following ? "minus.circle" : "plus.circle") { store.toggleFollow(team) }
@@ -27,7 +50,7 @@ struct HomeGameCard: View {
         }
     }
 
-    private func card(away: SportsTeam?, home: SportsTeam?) -> some View {
+    private func card(away: SportsTeam?, home: SportsTeam?, showsPicker: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
                 SportsLogo(url: away?.logo, size: 34)
@@ -41,6 +64,7 @@ struct HomeGameCard: View {
                 Text(home?.libraryItem.name ?? "Home")
             }
             .font(.subheadline.weight(.semibold)).lineLimit(1)
+            .padding(.trailing, showsPicker ? 38 : 0)
         }
         .padding(14)
         .frame(width: 230, alignment: .leading)
@@ -95,8 +119,9 @@ struct HomeChannelCard: View {
 struct ChannelLogo: View {
     let url: URL?
     var body: some View {
-        AsyncImage(url: url) { image in image.resizable().scaledToFit().padding(12) } placeholder: {
-            Image(systemName: "tv").font(.title2).foregroundStyle(.secondary)
+        ArtworkImage(url: url, pixels: 320) { phase in
+            if let image = phase.image { image.resizable().scaledToFit().padding(12) }
+            else { Image(systemName: "tv").font(.title2).foregroundStyle(.secondary) }
         }
         .accessibilityHidden(true)
     }

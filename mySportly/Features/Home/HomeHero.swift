@@ -81,10 +81,18 @@ struct HeroGamePage: View {
                 .font(.title3.bold()).lineLimit(2)
             if let league = store.homeSports.leagues[game.game.leagueID] { Text(league.name).font(.subheadline).opacity(0.85) }
         } actions: {
-            if game.state == .live {
+            let canPlay = game.state == .live && store.canPlayGame(game.game)
+            if canPlay {
                 Button("Watch", systemImage: "play.fill") { store.watchGame(game.game, source: "hero.\(game.id)") }
                     .buttonStyle(.glassProminent)
                     .accessibilityIdentifier("home-hero-watch")
+            }
+            if !canPlay || store.feedCount(for: game.id, includeOtherLineups: true) > 1 {
+                Button("Choose Stream", systemImage: "antenna.radiowaves.left.and.right") {
+                    store.homeDestination = .game(game.id)
+                }
+                .labelStyle(.iconOnly).buttonStyle(.glass)
+                .accessibilityIdentifier("home-hero-streams")
             }
             let playing = [away, home].compactMap { $0 }
             if !playing.isEmpty {
@@ -188,14 +196,14 @@ struct HeroContinuePage: View {
             // The artwork itself fills the page, up under the bars.
             Color.clear
                 .overlay(alignment: .top) {
-                    AsyncImage(url: item.artwork) { phase in
+                    ArtworkImage(url: item.artwork, pixels: 1_280) { phase in
                         if let image = phase.image { image.resizable().scaledToFill() }
                         else { LinearGradient(colors: [.indigo.opacity(0.6), .secondary.opacity(0.25)], startPoint: .topLeading, endPoint: .bottomTrailing) }
                     }
                 }
                 .overlay(alignment: .top) {
                     if let backdrop = tmdb?.backdropURLs.first {
-                        AsyncImage(url: backdrop, transaction: Transaction(animation: .easeOut(duration: 0.4))) { phase in
+                        ArtworkImage(url: backdrop, pixels: 1_280, transaction: Transaction(animation: .easeOut(duration: 0.4))) { phase in
                             if let image = phase.image { image.resizable().scaledToFill().transition(.opacity) }
                         }
                     }

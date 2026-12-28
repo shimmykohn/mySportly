@@ -6,6 +6,19 @@ import UIKit
         continueAfterFailure = false
         XCUIDevice.shared.orientation = UIDevice.current.userInterfaceIdiom == .pad ? .landscapeLeft : .portrait
     }
+    func testLiveCardOffersFeedSelectionBeforeStartingPlayback() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["--demo", "--demo-sports-api-check", "--demo-home-follows"]
+        app.launch()
+        app.waitForSavedCatalog()
+        let picker = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'game-streams-'")).firstMatch
+        XCTAssertTrue(picker.waitForExistence(timeout: 15))
+        picker.tap()
+        XCTAssertTrue(app.descendants(matching: .any)["game-stream-picker"].firstMatch.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["watch-sports-game"].firstMatch.exists)
+        XCTAssertFalse(app.descendants(matching: .any)["stream-preview"].firstMatch.exists)
+    }
+
     func testHomeGameAndTeamPageGamePlay() throws {
         let app = XCUIApplication()
         app.launchArguments = ["--demo", "--demo-sports-api-check", "--demo-home-follows"]
