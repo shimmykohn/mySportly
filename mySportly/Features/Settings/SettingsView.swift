@@ -11,6 +11,19 @@ struct SettingsView: View {
                     .accessibilityIdentifier("downloads-settings")
                 Picker("Appearance", selection: preference("preferences.appearance", fallback: "System")) { ForEach(["System", "Light", "Dark"], id: \.self) { Text($0) } }
             }
+            Section {
+                Picker("Streaming Quality", selection: Binding(get: { store.playback.quality }, set: { quality in
+                    store.set("preferences.streamQuality", quality.rawValue)
+                    store.playback.quality = quality
+                    store.secondPlayback.quality = quality
+                })) {
+                    ForEach(StreamQuality.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }
+                NavigationLink { PerformanceView() } label: { Label("Performance", systemImage: "gauge.with.dots.needle.50percent") }
+                    .accessibilityIdentifier("performance-settings")
+            } header: { Text("Playback") } footer: {
+                Text("Quality applies when an HLS stream offers multiple resolutions. Choosing a lower limit can help on a slower connection.")
+            }
             Section("iCloud") {
                 Toggle("Sync Personal Choices", isOn: Binding(get: { store.personal.cloudRequested }, set: { store.personal.requestCloudSync($0) }))
                 if store.personal.syncChangeNeedsRelaunch { Label("Takes effect the next time you open the app.", systemImage: "info.circle").font(.footnote) }
@@ -94,5 +107,72 @@ struct InterestsView: View {
                 }
             }
         }.navigationTitle("Interests and Sports")
+    }
+}
+
+
+/// A short, shareable report kept in memory. Build each row from an explicit
+/// allowlist so neither provider credentials nor viewing history can leak.
+private struct PerformanceView: View {
+    @Environment(AppStore.self) private var store
+
+    private struct Reading: Identifiable {
+        let label: String
+        let value: String
+        var id: String { label }
+        init(_ label: String, _ value: String) { self.label = label; self.value = value }
+        init(_ label: String, ms: Int?) { self.init(label, ms.map { "\($0) ms" } ?? "—") }
+    }
+
+    private func readings(_ timing: PlaybackTiming?) -> [Reading] {
+        guard let timing else { return [] }
+        return [
+            Reading("Type", timing.live ? "Live" : "On demand"),
+            Reading("Player shown", ms: timing.presentationMilliseconds),
+            Reading("Address ready", ms: timing.addressMilliseconds),
+            Reading("Stream ready", ms: timing.readyMilliseconds),
+            Reading("Playing", ms: timing.playingMilliseconds),
+            Reading("First video frame", ms: timing.frameMilliseconds),
+            Reading("Stalls", "\(timing.stalls)"),
+            Reading("Reconnects", "\(timing.reconnects)")
+        ]
+    }
+
+    private func rows(_ values: [Reading]) -> some View {
+        ForEach(values) { value in LabeledContent(value.label, value: value.value).monospacedDigit() }
+    }
+
+    var body: some View {
+        let launch = [
+            Reading("Build", Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "—"),
+            Reading("First interaction ready", ms: store.launchTimeline.milliseconds(to: .firstInteractive)),
+            Reading("Catalog ready", ms: store.launchTimeline.milliseconds(to: .catalogPrepared)),
+            Reading("Channels", "\(store.channels.count)"),
+            Reading("Guide listings", "\(store.catalog.programs.count)")
+        ]
+        let primary = readings(store.playback.timing)
+        let secondary = readings(store.secondPlayback.timing)
+        List {
+            Section("App Launch") { rows(launch) }
+            Section {
+                if primary.isEmpty { Text("Open a stream to see its timings here.").foregroundStyle(.secondary) }
+                else { rows(primary) }
+            } header: { Text("Last Playback") } footer: {
+                Text("Times start when you select or retry a stream. Opening the player and preparing the address can overlap. A dash means the app hasn’t measured that step. The first frame requires a visible video view.")
+            }
+            if !secondary.isEmpty { Section("Last Second Stream") { rows(secondary) } }
+            Section {
+                ShareLink(item: report(launch, primary, secondary)) {
+                    Label("Share Timings", systemImage: "square.and.arrow.up")
+                }
+            } footer: { Text("These numbers stay on this device until you share them. The report leaves out titles, channel names, addresses and sign-in details.") }
+        }.navigationTitle("Performance").navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func report(_ launch: [Reading], _ primary: [Reading], _ secondary: [Reading]) -> String {
+        [("mySportly", launch), ("Playback", primary), ("Second stream", secondary)]
+            .filter { !$0.1.isEmpty }
+            .map { title, values in ([title] + values.map { "\($0.label) \($0.value)" }).joined(separator: "\n") }
+            .joined(separator: "\n\n")
     }
 }
