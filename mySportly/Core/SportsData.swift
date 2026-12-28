@@ -87,21 +87,26 @@ public struct SportsDataIndex: Sendable {
         games = Dictionary(uniqueKeysWithValues: catalog.games.map { ($0.id, $0) })
         orderedGames = catalog.games.sorted { $0.start == $1.start ? $0.id < $1.id : $0.start < $1.start }
         var logos: [String: URL] = [:], membership: [String: Set<String>] = [:], teamLeagues: [String: String] = [:]
+        var teamItems: [String: SportsLibraryItem] = [:], leagueItems: [String: SportsLibraryItem] = [:]
         var choices = Dictionary(uniqueKeysWithValues: (SportsFollowCatalog.teams + SportsFollowCatalog.leagues).map { ($0.name, $0) })
         for league in catalog.leagues {
-            if let logo = league.logo { logos[league.libraryItem.id] = logo }
-            choices[league.libraryItem.name] = SportsFollowChoice(name: league.libraryItem.name, kind: .league, league: league.name, aliases: [])
+            let item = league.libraryItem
+            leagueItems[league.id] = item
+            if let logo = league.logo { logos[item.id] = logo }
+            choices[item.name] = SportsFollowChoice(name: item.name, kind: .league, league: league.name, aliases: [])
         }
         for team in catalog.teams {
-            teamLeagues[team.libraryItem.id] = leagues[team.leagueID]?.name
-            if let logo = team.logo { logos[team.libraryItem.id] = logo }
+            let item = team.libraryItem
+            teamItems[team.id] = item
+            teamLeagues[item.id] = leagues[team.leagueID]?.name
+            if let logo = team.logo { logos[item.id] = logo }
             let existing = SportsFollowCatalog.choice(named: team.name)
-            choices[team.libraryItem.name] = SportsFollowChoice(name: team.libraryItem.name, kind: .team, league: leagues[team.leagueID]?.name ?? "", aliases: existing?.aliases ?? [])
+            choices[item.name] = SportsFollowChoice(name: item.name, kind: .team, league: leagues[team.leagueID]?.name ?? "", aliases: existing?.aliases ?? [])
         }
         for game in orderedGames {
-            if let home = teams[game.homeID] { membership[home.libraryItem.id, default: []].insert(game.id) }
-            if let away = teams[game.awayID] { membership[away.libraryItem.id, default: []].insert(game.id) }
-            if let league = leagues[game.leagueID] { membership[league.libraryItem.id, default: []].insert(game.id) }
+            if let home = teamItems[game.homeID] { membership[home.id, default: []].insert(game.id) }
+            if let away = teamItems[game.awayID] { membership[away.id, default: []].insert(game.id) }
+            if let league = leagueItems[game.leagueID] { membership[league.id, default: []].insert(game.id) }
         }
         self.logos = logos; self.membership = membership; self.teamLeagues = teamLeagues
         self.choices = choices.values.sorted { $0.name < $1.name }
@@ -112,6 +117,7 @@ public struct SportsDataIndex: Sendable {
         }
         self.leagueTeams = leagueTeams
     }
+    public func gameIDs(for item: SportsLibraryItem) -> Set<String> { membership[item.id] ?? [] }
     public func logo(for item: SportsLibraryItem) -> URL? { logos[item.id] }
     public func leagueName(for item: SportsLibraryItem) -> String { teamLeagues[item.id] ?? item.league }
     public func teams(in league: SportsLibraryItem) -> [SportsLibraryItem] { leagueTeams[league.id] ?? [] }
@@ -152,16 +158,18 @@ public struct SportsGameMatcher: Sendable {
     }
     private let candidates: [Candidate]
     private let tokens: [String: Set<Int>]
-    private static let clockPattern = try! NSRegularExpression(pattern: #"(?i)\b(\d{1,2}):(\d{2})\s*(am|pm)?\b"#)
+    private static let clockPattern = try! NSRegularExpression(pattern: #"(?i)\b(\d{1,2})(?::(\d{2})|(?=\s*[ap]m\b))\s*(am|pm)?\b(?:\s*\(?(E[DS]?T|C[DS]?T|M[DS]?T|P[DS]?T|UTC|GMT)\b\)?)?"#)
+    private static let clockZones = ["E": "America/New_York", "C": "America/Chicago", "M": "America/Denver", "P": "America/Los_Angeles"]
     private static let datePattern = try! NSRegularExpression(pattern: #"\b(20\d{2})-(\d{1,2})-(\d{1,2})\b|\b(\d{1,2})/(\d{1,2})(?:/(\d{4}))?\b"#)
     public init(index: SportsDataIndex) {
         var candidates: [Candidate] = [], tokens: [String: Set<Int>] = [:]
         for game in index.orderedGames where game.status == .scheduled || game.status == .live {
             guard let home = index.teams[game.homeID], let away = index.teams[game.awayID] else { continue }
             let position = candidates.count
-            candidates.append(Candidate(game: game, home: SportsFollowMatcher([home.name]), away: SportsFollowMatcher([away.name])))
+            candidates.append(Candidate(game: game, home: SportsFollowMatcher(team: home),
+                                         away: SportsFollowMatcher(team: away)))
             for team in [home, away] {
-                let aliases = [team.name] + (SportsFollowCatalog.choice(named: team.name)?.aliases ?? [])
+                let aliases = [team.name] + (team.aliases ?? []) + (SportsFollowCatalog.choice(named: team.name)?.aliases ?? [])
                 for word in aliases.flatMap({ SportsFollowMatcher.normalize($0).split(separator: " ").map(String.init) }) where word.count > 2 {
                     tokens[word, default: []].insert(position)
                 }
@@ -179,44 +187,61 @@ public struct SportsGameMatcher: Sendable {
         return first
     }
     public func matchChannel(name: String, group: String, refreshed: Date?, at date: Date, timeZone: TimeZone) -> SportsGame? {
-        guard name.contains(":"), !candidates.isEmpty, let refreshed, date.timeIntervalSince(refreshed) >= -300, date.timeIntervalSince(refreshed) < 6 * 3600 else { return nil }
+        guard !candidates.isEmpty, let refreshed, date.timeIntervalSince(refreshed) >= -300, date.timeIntervalSince(refreshed) < 6 * 3600 else { return nil }
+        guard name.contains(":") || name.localizedCaseInsensitiveContains("pm") || name.localizedCaseInsensitiveContains("am") else { return nil }
         let ns = name as NSString
         let clockMatches = Self.clockPattern.matches(in: name, range: NSRange(location: 0, length: ns.length))
         // Most catalogs use prefixes such as "US:". A colon alone is not a
         // clock; reject those before normalizing names or allocating calendars.
         guard !clockMatches.isEmpty, !ListingAvailability.isInactiveChannel(name), !Self.isReplayOrStudio(name) else { return nil }
-        var calendar = Calendar(identifier: .gregorian); calendar.timeZone = timeZone
-        guard !Self.hasConflictingDate(name, date: date, calendar: calendar) else { return nil }
-        // Require an explicit start time. Reused slots without a time stay unmatched.
+        // Only explicit labels override the device time zone. A generic
+        // provider slot without a clock still cannot identify a broadcast.
         let participants = matchingParticipants(title: name, context: group)
         guard !participants.isEmpty else { return nil }
-        let clocks = clockMatches.compactMap { result -> Int? in
-            guard let rawHour = Int(ns.substring(with: result.range(at: 1))), let minute = Int(ns.substring(with: result.range(at: 2))), minute < 60 else { return nil }
+        let clocks = clockMatches.compactMap { result -> (Int, Calendar)? in
+            guard let rawHour = Int(ns.substring(with: result.range(at: 1))) else { return nil }
+            let minute = result.range(at: 2).location == NSNotFound ? 0 : (Int(ns.substring(with: result.range(at: 2))) ?? 60)
+            guard minute < 60 else { return nil }
             var hour = rawHour
             if result.range(at: 3).location != NSNotFound {
                 guard (1...12).contains(hour) else { return nil }
                 hour %= 12
                 if ns.substring(with: result.range(at: 3)).lowercased() == "pm" { hour += 12 }
             }
-            guard hour < 24 else { return nil }; return hour * 60 + minute
+            guard hour < 24 else { return nil }
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = timeZone
+            if result.range(at: 4).location != NSNotFound {
+                let label = ns.substring(with: result.range(at: 4)).uppercased()
+                if let name = Self.clockZones[String(label.prefix(1))], let zone = TimeZone(identifier: name) {
+                    calendar.timeZone = zone
+                } else if let zone = TimeZone(secondsFromGMT: 0) { calendar.timeZone = zone }
+            }
+            return (hour * 60 + minute, calendar)
         }
-        guard !clocks.isEmpty else { return nil }
         let matches = participants.filter { game in
-            guard calendar.isDate(game.start, inSameDayAs: date), game.start > date - 8 * 3600 else { return false }
-            let components = calendar.dateComponents([.hour, .minute], from: game.start)
-            let minutes = (components.hour ?? 0) * 60 + (components.minute ?? 0)
-            return clocks.contains { abs($0 - minutes) <= 15 }
+            guard game.start > date - 8 * 3600 else { return false }
+            return clocks.contains { minutes, calendar in
+                guard calendar.isDate(game.start, inSameDayAs: date),
+                      !Self.hasConflictingDate(name, date: game.start, calendar: calendar) else { return false }
+                let components = calendar.dateComponents([.hour, .minute], from: game.start)
+                let scheduled = (components.hour ?? 0) * 60 + (components.minute ?? 0)
+                return abs(minutes - scheduled) <= 15
+            }
         }
         return matches.count == 1 ? matches.first : nil
     }
     private func matchingParticipants(title: String, context: String) -> [SportsGame] {
-        let words = SportsFollowMatcher.normalize(title).split(separator: " ").map(String.init)
+        let normalized = SportsFollowMatcher.normalize(title)
+        let words = normalized.split(separator: " ").map(String.init)
         let ids = Set(words.flatMap { tokens[$0] ?? [] })
+        guard !ids.isEmpty else { return [] }
+        let evidence = SportsFollowMatcher.normalize(title + " " + context)
         return ids.compactMap { position in
             let candidate = candidates[position]
             // Context is provider evidence only, never the candidate's guessed league.
-            guard !candidate.home.matches(text: title, context: context).isEmpty,
-                  !candidate.away.matches(text: title, context: context).isEmpty else { return nil }
+            guard !candidate.home.matches(normalized: normalized, surroundings: evidence).isEmpty,
+                  !candidate.away.matches(normalized: normalized, surroundings: evidence).isEmpty else { return nil }
             return candidate.game
         }
     }
@@ -236,5 +261,51 @@ public struct SportsGameMatcher: Sendable {
     static func isReplayOrStudio(_ text: String) -> Bool {
         let value = SportsFollowMatcher.normalize(text)
         return [" replay ", " highlights ", " classic ", " pregame ", " pre game ", " postgame ", " post game ", " preview "].contains(where: value.contains)
+    }
+}
+
+/// A schedule can have two games between the same teams on the same day.
+/// Keep both, and attach each broadcast to its nearest unambiguous start.
+struct SportsBroadcastSchedule {
+    let games: [String: SportsGame]
+    private let byPair: [String: [SportsGame]]
+
+    init(_ scheduled: [SportsGame], at date: Date) {
+        let nearby = scheduled.filter { $0.start > date - 8 * 3600 && $0.start < date + 7 * 86400 }
+        games = Dictionary(uniqueKeysWithValues: nearby.map { ($0.id, $0) })
+        byPair = Dictionary(grouping: nearby) { [$0.homeID, $0.awayID].sorted().joined(separator: "|") }
+    }
+
+    func match(pair: String, program: GuideProgram) -> SportsGame? {
+        guard let games = byPair[pair] else { return nil }
+        var best: SportsGame?, nearest = TimeInterval.infinity, second = TimeInterval.infinity
+        for game in games {
+            let delta = abs(game.start.timeIntervalSince(program.start))
+            // A channel's early preview may have ended before kickoff. Attaching
+            // that interval would invalidate the entire sports directory.
+            guard delta <= 3 * 3600, program.end > game.start else { continue }
+            if delta < nearest {
+                second = nearest
+                best = game
+                nearest = delta
+            } else { second = min(second, delta) }
+        }
+        guard let best, second - nearest >= 15 * 60 else { return nil }
+        return best
+    }
+}
+
+extension SportsGame {
+    /// Without a schedule, staggered starts on different networks are one
+    /// broadcast only if their windows substantially overlap. Compare against
+    /// the first start, so a chain of reruns cannot swallow a doubleheader.
+    func overlapsBroadcast(_ program: GuideProgram) -> Bool {
+        guard let guideEnd else { return false }
+        let end = Date(timeIntervalSince1970: guideEnd)
+        let delta = program.start.timeIntervalSince(start)
+        let overlap = min(end, program.end).timeIntervalSince(program.start)
+        guard delta >= 0, delta <= 90 * 60, overlap > 0 else { return false }
+        let shorter = min(end.timeIntervalSince(start), program.end.timeIntervalSince(program.start))
+        return delta <= 15 * 60 || (overlap >= 30 * 60 && overlap >= shorter / 2)
     }
 }

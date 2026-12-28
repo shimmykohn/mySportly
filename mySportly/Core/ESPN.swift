@@ -172,7 +172,18 @@ public struct ESPNSnapshot: Codable, Sendable {
 
     /// Adds a feed's events, replacing the ones it already had.
     public mutating func store(_ found: (events: [ESPN.Event], teams: [ESPN.Team], logo: URL?), league: ESPN.League, key: String, at date: Date) {
-        for event in found.events { events[event.id] = event }
+        for var event in found.events {
+            // Team schedules and the daily scoreboard often list different
+            // broadcasters. Their request completion order must not lose a feed.
+            if let previous = events[event.id], previous.leagueID == event.leagueID,
+               previous.homeID == event.homeID, previous.awayID == event.awayID, previous.start == event.start {
+                event.networks = Array(Set(event.networks + previous.networks)).sorted()
+                if event.status == .unknown || (event.status == .scheduled && [.live, .finished].contains(previous.status)) {
+                    event.status = previous.status
+                }
+            }
+            events[event.id] = event
+        }
         var known = Dictionary((teams[league.id] ?? []).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         for team in found.teams {
             if known[team.id] == nil { known[team.id] = team }
@@ -214,13 +225,31 @@ public struct ESPNSnapshot: Codable, Sendable {
             }
         }
         let teamIDs = Set(catalog.teams.map(\.id))
-        catalog.games = events.values.compactMap { event -> SportsGame? in
+        let scheduled = events.values.compactMap { event -> SportsGame? in
             let home = event.leagueID + "." + event.homeID, away = event.leagueID + "." + event.awayID
             guard teamIDs.contains(home), teamIDs.contains(away) else { return nil }
             var game = SportsGame(id: "espn." + event.id, leagueID: event.leagueID, homeID: home, awayID: away, timestamp: event.start, status: event.status)
             game.networks = event.networks.isEmpty ? nil : event.networks
             return game
         }.sorted { $0.id < $1.id }
+        // A scoreboard and a season feed may assign different identifiers to
+        // the exact same kickoff. Keep one stable ID and every broadcaster.
+        struct Kickoff: Hashable {
+            let league: String, first: String, second: String, time: Double
+        }
+        var games: [Kickoff: SportsGame] = [:]
+        for game in scheduled {
+            let key = Kickoff(league: game.leagueID, first: min(game.homeID, game.awayID),
+                              second: max(game.homeID, game.awayID), time: game.timestamp)
+            guard var known = games[key] else { games[key] = game; continue }
+            let networks = Set((known.networks ?? []) + (game.networks ?? []))
+            known.networks = networks.isEmpty ? nil : networks.sorted()
+            if known.status == .unknown ||
+                (known.status == .scheduled && game.status != .unknown) ||
+                (known.status == .live && game.status == .finished) { known.status = game.status }
+            games[key] = known
+        }
+        catalog.games = games.values.sorted { $0.id < $1.id }
         return catalog
     }
 }
@@ -263,8 +292,13 @@ public enum SportsNetworks {
     /// Letters and digits of the locally cleaned name, lowercased, without a
     /// trailing East/West; a known short name maps to the full one.
     public static func key(_ name: String) -> String {
-        var words = GroupNames.normalized(NameCleaning.local(name)).split(separator: " ").map(String.init)
-        if let last = words.last, ["east", "west", "hd", "us", "usa"].contains(last), words.count > 1 { words.removeLast() }
+        // Preserve "+" (ESPN+ is a different service from ESPN) and channel
+        // numbers. Strip only standalone technical labels and edition suffixes.
+        let clean = NameCleaning.local(name).replacingOccurrences(of: "+", with: " plus ")
+        var words = GroupNames.normalized(clean).split(separator: " ").map(String.init)
+        while let last = words.last, ["east", "west", "hd", "us", "usa", "720p", "1080p", "1080i", "2160p"].contains(last), words.count > 1 {
+            words.removeLast()
+        }
         let joined = words.joined()
         return aliases[joined] ?? joined
     }

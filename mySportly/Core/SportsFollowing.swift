@@ -5,12 +5,23 @@ public enum SportsFollowKind: String, CaseIterable, Codable, Sendable { case tea
 public struct SportsLibraryItem: Codable, Identifiable, Hashable, Sendable {
     public let name: String
     public let kind: SportsFollowKind
-    public var id: String { (kind == .team ? "team." : "league.") + StableID.hash(SportsFollowMatcher.normalize(name)) }
+    public let id: String
+    private enum CodingKeys: CodingKey { case name, kind }
+    private static func identifier(for name: String, kind: SportsFollowKind) -> String {
+        (kind == .team ? "team." : "league.") + StableID.hash(SportsFollowMatcher.normalize(name))
+    }
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        name = try values.decode(String.self, forKey: .name)
+        kind = try values.decode(SportsFollowKind.self, forKey: .kind)
+        id = Self.identifier(for: name, kind: kind)
+    }
     public var league: String { SportsFollowCatalog.choice(named: name)?.league ?? "" }
     public init(name: String, kind: SportsFollowKind) {
         if let choice = SportsFollowCatalog.choice(named: name), choice.kind == kind { self.name = choice.name }
         else { self.name = name.trimmingCharacters(in: .whitespacesAndNewlines) }
         self.kind = kind
+        id = Self.identifier(for: self.name, kind: kind)
     }
 }
 
@@ -227,7 +238,9 @@ public enum SportsFollowCatalog {
         for alias in ambiguous { aliases.removeValue(forKey: alias) }
         return (names, aliases)
     }()
+    private static let exact = Dictionary((teams + leagues).map { ($0.name, $0) }, uniquingKeysWith: { _, last in last })
     public static func choice(named name: String) -> SportsFollowChoice? {
+        if let match = exact[name] { return match }
         let value = SportsFollowMatcher.normalize(name)
         return lookup.names[value] ?? lookup.aliases[value]
     }
@@ -251,6 +264,19 @@ public struct SportsFollowMatcher: Sendable {
     public var isEmpty: Bool { follows.isEmpty }
     private static let ambiguous: Set<String> = ["cardinals", "panthers", "giants", "jets", "kings", "rangers", "heat", "magic", "jazz", "wild", "stars", "blues", "athletics"]
 
+    /// A provider's short name must not bypass the league requirement on
+    /// ambiguous nicknames such as Giants or Jets.
+    init(team: SportsTeam) {
+        let aliases = (team.aliases ?? []).filter { alias in
+            guard !Self.ambiguous.contains(alias.lowercased()) else { return false }
+            if let existing = SportsFollowCatalog.choice(named: alias) {
+                return existing.kind == .team && existing.name == team.libraryItem.name
+            }
+            return true
+        }
+        self.init([team.name] + aliases)
+    }
+
     public init(_ names: [String]) {
         var seen = Set<String>()
         follows = names.compactMap { input in
@@ -268,7 +294,10 @@ public struct SportsFollowMatcher: Sendable {
         }
     }
     public func matches(text: String, context: String = "") -> [String] {
-        let body = Self.normalize(text), surroundings = Self.normalize(text + " " + context)
+        matches(normalized: Self.normalize(text), surroundings: Self.normalize(text + " " + context))
+    }
+
+    func matches(normalized body: String, surroundings: String) -> [String] {
         return follows.compactMap { follow in
             follow.rules.contains { $0.matches(follow.league ? surroundings : body, context: surroundings) } ? follow.name : nil
         }

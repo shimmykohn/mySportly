@@ -71,3 +71,36 @@ import Testing
         #expect(ESPN.dayKey(Date(timeIntervalSince1970: 1_795_402_800)) == "20261122")
     }
 }
+
+extension ESPNTests {
+    @Test func scheduleAndScoreboardPreserveNetworkChoices() throws {
+        let league = try #require(ESPN.leagues.first)
+        var snapshot = ESPNSnapshot()
+        var event = ESPN.Event(id: "game", leagueID: league.id, start: 10, homeID: "a", awayID: "b", status: .live, networks: ["ESPN"])
+        snapshot.store(([event], [], nil), league: league, key: "day", at: .now)
+        event.status = .scheduled; event.networks = ["ABC"]
+        snapshot.store(([event], [], nil), league: league, key: "team", at: .now)
+        #expect(snapshot.events["game"]?.networks == ["ABC", "ESPN"])
+        #expect(snapshot.events["game"]?.status == .live)
+        #expect(SportsNetworks.key("US | ESPN 1080p HD") == SportsNetworks.key("ESPN"))
+        #expect(SportsNetworks.key("ESPN+") != SportsNetworks.key("ESPN"))
+    }
+}
+
+extension ESPNTests {
+    @Test func duplicateEventIDsAtTheSameKickoffKeepAllFeedsAndLaterGamesStaySeparate() throws {
+        let teamData = #"{"sports":[{"leagues":[{"teams":[{"team":{"id":"a","displayName":"Dallas Cowboys"}},{"team":{"id":"b","displayName":"Green Bay Packers"}}]}]}]}"#
+        let teams = try ESPN.teams(Data(teamData.utf8))
+        var snapshot = ESPNSnapshot()
+        let schedule = ESPN.Event(id: "a", leagueID: league.id, start: 10, homeID: "a", awayID: "b", status: .scheduled, networks: ["ABC"])
+        let scoreboard = ESPN.Event(id: "b", leagueID: league.id, start: 10, homeID: "b", awayID: "a", status: .live, networks: ["ESPN"])
+        var later = schedule
+        later.id = "c"; later.start += 10800
+        snapshot.store(([scoreboard, later, schedule], teams, nil), league: league, key: "day", at: .now)
+        let catalog = snapshot.catalog(over: SportsCatalog())
+        #expect(catalog.games.map(\.id) == ["espn.a", "espn.c"])
+        #expect(catalog.games.first?.status == .live)
+        #expect(catalog.games.first?.networks == ["ABC", "ESPN"])
+        #expect(catalog.games.last?.networks == ["ABC"])
+    }
+}

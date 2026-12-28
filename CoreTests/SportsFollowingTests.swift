@@ -47,4 +47,19 @@ import Testing
         #expect(groups["hd"] == ["hd", "4k"])
         #expect(groups.count == 2)
     }
+
+    @Test func openingAFoldedFeedStillOffersTheOtherEventSlotsAndTheirCopies() {
+        let events = ["13": ["13", "14"], "14": ["13", "14"]]
+        let groups = [["13", "backup"], ["14", "4K"]]
+        func choices(_ id: String, separated: Set<String> = []) -> [String] {
+            PlaybackAlternatives.choices(for: id, events: events, variants: { key in
+                groups.first { $0.contains(key) } ?? [key]
+            }, separated: separated.contains)
+        }
+        #expect(choices("backup") == ["13", "backup", "14", "4K"])
+        #expect(choices("14") == choices("4K"))
+        #expect(choices("13", separated: ["backup", "4K"]) == ["13", "14"])
+        #expect(choices("4K", separated: ["4K"]) == ["4K"])
+        #expect(choices("unrelated") == ["unrelated"])
+    }
 }
