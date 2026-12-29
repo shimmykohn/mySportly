@@ -1,5 +1,4 @@
 import AVFoundation
-import UIKit
 import XCTest
 @testable import mySportly
 
@@ -119,8 +118,7 @@ final class SportsDataDeviceTests: XCTestCase {
             try XCTSkipIf(number("active_cons") >= max(1, number("max_connections")), "Provider connection is occupied; no stream opened")
             let player = PlaybackController(), layer = AVPlayerLayer()
             layer.player = player.player; layer.frame = CGRect(x: 0, y: 120, width: 320, height: 180)
-            let window = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows).first(where: \.isKeyWindow)
-            try XCTUnwrap(window).layer.addSublayer(layer)
+            try attachPlaybackTestLayer(layer)
             defer { player.stop(); layer.player = nil; layer.removeFromSuperlayer() }
             let alternatives = choices.filter { $0.0.id == selected.0.id && $0.1.id != channel.id }
             let started = ContinuousClock.now

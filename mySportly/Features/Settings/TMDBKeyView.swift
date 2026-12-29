@@ -16,7 +16,7 @@ struct TMDBKeyView: View {
             }
             Section {
                 SecureField(tmdb.configured ? "Replace Token" : "API Read Access Token", text: $token)
-                    .textContentType(.password).autocorrectionDisabled().textInputAutocapitalization(.never)
+                    .textContentType(.password).verbatimInput()
                     .accessibilityIdentifier("tmdb-token-field")
                 Button("Save") {
                     do { try tmdb.save(token); token = ""; error = nil }

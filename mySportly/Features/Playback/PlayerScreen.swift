@@ -1,7 +1,7 @@
 import SwiftUI
 import AVKit
 
-/// The mini player in the tab bar accessory.
+/// The mini player in the tab bar accessory or Mac library.
 struct CompactPlayer: View {
     @Environment(AppStore.self) private var store
     var body: some View {
@@ -11,9 +11,15 @@ struct CompactPlayer: View {
                     HStack(spacing: 10) {
                         ZStack {
                             ChannelLogo(url: channel.logo).frame(width: 34, height: 34)
+                            #if os(macOS)
+                            // The full window can close before AVKit draws its first frame.
+                            VideoLayerView(player: store.playback.player, onDisplayChange: store.playback.videoDisplayChanged)
+                                .allowsHitTesting(false)
+                            #else
                             if store.playback.hasVideoFrame {
                                 VideoLayerView(player: store.playback.player).background(.black)
                             }
+                            #endif
                         }
                         .frame(width: 60, height: 34)
                         .clipShape(.rect(cornerRadius: 6))
@@ -28,7 +34,7 @@ struct CompactPlayer: View {
                 .buttonStyle(.plain)
                 .playerSource("player.accessory")
                 .accessibilityLabel("Open player for \(store.name(channel))")
-                Button(store.playback.isPlaying ? "Pause" : "Play", systemImage: store.playback.isPlaying ? "pause.fill" : "play.fill") { store.playback.toggle() }
+                Button(store.playback.canPause ? "Pause" : "Play", systemImage: store.playback.canPause ? "pause.fill" : "play.fill") { store.playback.toggle() }
                     .labelStyle(.iconOnly)
                 Button("Stop", systemImage: "xmark") { store.stopPlayback() }
                     .labelStyle(.iconOnly).buttonStyle(.plain).foregroundStyle(.primary)
@@ -40,6 +46,7 @@ struct CompactPlayer: View {
     }
 }
 
+#if os(iOS)
 /// Full-screen player: the system video player (its own transport controls,
 /// per the HIG) with the title and live progress below. Swipe down to
 /// minimize; landscape on iPhone shows only the video. A second stream can
@@ -132,8 +139,10 @@ struct PlayerScreen: View {
     }
 }
 
+#endif
+
 /// The second stream: video only, with its state over it.
-private struct SecondTile: View {
+struct SecondTile: View {
     @Environment(AppStore.self) private var store
 
     var body: some View {
@@ -165,7 +174,7 @@ private struct SecondTile: View {
 }
 
 /// Title row under each video in two-up viewing. Tap the speaker to hear that one.
-private struct TileCaption: View {
+struct TileCaption: View {
     let title: String
     let subtitle: String
     let hasSound: Bool
@@ -192,7 +201,7 @@ private struct TileCaption: View {
     }
 }
 
-private struct PlayerDetails: View {
+struct PlayerDetails: View {
     @Environment(AppStore.self) private var store
 
     var body: some View {
@@ -254,7 +263,7 @@ private struct PlayerDetails: View {
 }
 
 /// Retry and alternatives remain reachable even with the native controls hidden.
-private struct PlaybackIssue: View {
+struct PlaybackIssue: View {
     let controller: PlaybackController
     var second = false
 
@@ -300,6 +309,7 @@ struct StreamsMenu: View {
     }
 }
 
+#if os(iOS)
 /// Shows the Streams button for a few seconds after each tap on the video.
 @MainActor @Observable final class OverlayReveal {
     private(set) var visible = false
@@ -325,3 +335,4 @@ private struct RevealedStreams: View {
         }
     }
 }
+#endif

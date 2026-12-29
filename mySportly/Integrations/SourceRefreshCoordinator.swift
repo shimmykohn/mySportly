@@ -1,5 +1,30 @@
+import Foundation
+#if os(macOS)
+/// A single reschedulable wake-up while the Mac app is running. Launch and
+/// reactivation also check for missed work after sleep or quitting.
+@MainActor final class SourceRefreshCoordinator {
+    private weak var store: AppStore?
+    private var scheduled: Task<Void, Never>?
+    var registered: Bool { store != nil }
+
+    func register(store: AppStore) { self.store = store }
+
+    func schedule(at date: Date?) {
+        scheduled?.cancel()
+        scheduled = nil
+        guard let date, let store else { return }
+        scheduled = Task { [weak self, weak store] in
+            do {
+                try await Task.sleep(for: .seconds(max(60, date.timeIntervalSinceNow)), tolerance: .seconds(15))
+            } catch { return }
+            guard !Task.isCancelled, let self, let store else { return }
+            self.scheduled = nil
+            await store.refreshDueSources()
+        }
+    }
+}
+#else
 import BackgroundTasks
-import UIKit
 
 @MainActor final class SourceRefreshCoordinator {
     nonisolated static let identifier = "app.iska.mysportly.source-refresh"
@@ -44,3 +69,4 @@ import UIKit
         }
     }
 }
+#endif

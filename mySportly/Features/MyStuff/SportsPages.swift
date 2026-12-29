@@ -29,7 +29,7 @@ struct TeamPage: View {
             GameListSection(games: games) { selectedGame = $0 }
             SeasonSection(team: team, shown: Set(games.map(\.id)))
         }
-        .navigationTitle(team.name).navigationBarTitleDisplayMode(.inline)
+        .navigationTitle(team.name).toolbarTitleDisplayMode(.inline)
         .navigationDestination(item: $selectedGame) { SportsGameView(gameID: $0) }
     }
 }
@@ -64,7 +64,7 @@ struct LeaguePage: View {
                 }
             }
         }
-        .navigationTitle(league.name).navigationBarTitleDisplayMode(.inline)
+        .navigationTitle(league.name).toolbarTitleDisplayMode(.inline)
         .navigationDestination(item: $selectedGame) { SportsGameView(gameID: $0) }
     }
 }
@@ -174,8 +174,8 @@ struct FollowPicker: View {
                 }
             }
         }
-        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: kind == .team ? "Search teams" : "Search leagues")
-        .navigationTitle(kind == .team ? "Follow Teams" : "Add Leagues").navigationBarTitleDisplayMode(.inline)
+        .searchable(text: $query, placement: .catalogSearch, prompt: kind == .team ? "Search teams" : "Search leagues")
+        .navigationTitle(kind == .team ? "Follow Teams" : "Add Leagues").toolbarTitleDisplayMode(.inline)
         .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
     }
 }

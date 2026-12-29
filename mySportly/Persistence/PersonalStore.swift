@@ -3,6 +3,9 @@ import SwiftData
 import CloudKit
 import CoreData
 import Observation
+#if os(macOS)
+import Security
+#endif
 #if SWIFT_PACKAGE
 import SportlyCore
 #endif
@@ -46,12 +49,26 @@ import SportlyCore
     private(set) var ledger: [String: LedgerValue] = [:]
     static let cloudIdentifier = "iCloud.app.iska.mysportly"
 
+    /// Local Mac development builds may be signed without iCloud. Creating a
+    /// CloudKit container without its entitlement can terminate the process.
+    static let supportsCloud: Bool = {
+        guard Bundle.main.object(forInfoDictionaryKey: "SportlyCloudEnabled") as? Bool == true else { return false }
+        #if os(macOS)
+        guard let task = SecTaskCreateFromSelf(nil),
+              let containers = SecTaskCopyValueForEntitlement(task, "com.apple.developer.icloud-container-identifiers" as CFString, nil) as? [String]
+        else { return false }
+        return containers.contains(cloudIdentifier)
+        #else
+        return true
+        #endif
+    }()
+
     init(inMemory: Bool = false, defaults: UserDefaults = .standard) {
         self.defaults = defaults
         let requested = defaults.object(forKey: "personalCloudSync") as? Bool ?? true
         cloudRequested = requested; launchedWithCloud = requested
         let schema = Schema([PersonalEntry.self])
-        let cloudEnabled = !inMemory && cloudRequested && Bundle.main.object(forInfoDictionaryKey: "SportlyCloudEnabled") as? Bool == true
+        let cloudEnabled = !inMemory && cloudRequested && Self.supportsCloud
         let configuration = ModelConfiguration("Personal", schema: schema, isStoredInMemoryOnly: inMemory,
             cloudKitDatabase: cloudEnabled ? .private(Self.cloudIdentifier) : .none)
         do {

@@ -1,3 +1,4 @@
+#if os(iOS)
 import XCTest
 
 /// Opt-in acceptance check that leaves the supplied source connected in the
@@ -167,3 +168,4 @@ final class ProviderImportUITests: XCTestCase {
         return Int(count.compactMap(\.wholeNumberValue).map { String($0) }.joined()) ?? 0
     }
 }
+#endif

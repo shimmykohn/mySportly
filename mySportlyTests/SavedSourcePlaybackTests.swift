@@ -28,8 +28,7 @@ import XCTest
             let playback = PlaybackController()
             let layer = AVPlayerLayer(player: playback.player)
             layer.frame = CGRect(x: 0, y: 120, width: 640, height: 360)
-            let window = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows).first(where: \.isKeyWindow)
-            try XCTUnwrap(window).layer.addSublayer(layer)
+            try attachPlaybackTestLayer(layer)
             defer { playback.stop(); layer.player = nil; layer.removeFromSuperlayer() }
             let start = ContinuousClock.now
             let groups = PlaybackAlternatives.groups(candidates)
@@ -102,8 +101,7 @@ import XCTest
             let playback = PlaybackController()
             let layer = AVPlayerLayer(player: playback.player)
             layer.frame = CGRect(x: 0, y: 120, width: 320, height: 180)
-            let window = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows).first(where: \.isKeyWindow)
-            try XCTUnwrap(window, "A physical-device window is required").layer.addSublayer(layer)
+            try attachPlaybackTestLayer(layer)
             defer { playback.stop(); layer.player = nil; layer.removeFromSuperlayer() }
             let start = ContinuousClock.now
             playback.play(channel, url: try provider.playbackURL(channel, secrets: secrets), title: "Saved source playback check", preferredLanguage: "en")

@@ -87,6 +87,27 @@ import Testing
         #expect(ranked.shown.map(\.id) == ["en"] && ranked.versions["en"] == ["fr"])
     }
 
+    @Test func groupingKeepsProviderOrderAcrossLinkedVersionsAndSeparateSources() {
+        let second = UUID()
+        func movie(_ id: String, _ title: String, sourceID: UUID, tmdbID: Int? = nil) -> Movie {
+            Movie(id: id, sourceID: sourceID, providerID: id, rawTitle: title, title: title, tmdbID: tmdbID)
+        }
+        let items = [
+            movie("a", "Edition A", sourceID: source, tmdbID: 17),
+            movie("single", "Independent", sourceID: source),
+            movie("b", "Edition B", sourceID: source),
+            movie("c", "Edition C", sourceID: source, tmdbID: 17),
+            movie("other", "Edition A", sourceID: second, tmdbID: 17)
+        ]
+        let copies = ["Edition C": "Edition B"]
+        let group = VODCopies.grouped(items, copies: copies, rank: { _ in 0 })
+        #expect(group.shown.map(\.id) == ["single", "b", "other"])
+        #expect(group.versions == ["b": ["a", "c"]])
+        let preferred = VODCopies.fold(items, copies: copies) { $0.id == "c" ? 0 : 1 }
+        #expect(preferred.shown.map(\.id) == ["single", "c", "other"])
+        #expect(preferred.hidden["a"] == items[0] && preferred.hidden["b"] == items[2])
+    }
+
     @Test func sameTitleInOtherLanguagesGroupsWithoutAI() {
         let english = Movie(id: "en", sourceID: source, providerID: "1", rawTitle: "EN - Dune (2021)", title: "Dune")
         let french = Movie(id: "fr", sourceID: source, providerID: "2", rawTitle: "|FR| Dune (2021)", title: "Dune")

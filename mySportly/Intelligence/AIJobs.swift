@@ -1,5 +1,4 @@
 import Foundation
-import UIKit
 
 /// The catalog jobs that use the user's OpenAI key, run quietly and side by
 /// side in one queue of requests: games in the guide (Decisions API), the
@@ -99,7 +98,7 @@ extension AppStore {
         let version = openAI.generation, revision = guideRevision
         let limits = Self.aiLimits
         aiCoveredInputs = aiInputs; aiLastRunStarted = .now
-        aiPaused = false; aiLeftScreen = UIApplication.shared.applicationState == .background
+        aiPaused = false; aiLeftScreen = AppActivity.isBackgrounded
         aiRunning = true
         if shown { aiActivity = "Checking…" }
         backgroundTime.begin("ai")
@@ -309,7 +308,7 @@ extension AppStore {
             self.backgroundTime.end("ai")
             if paused && self.openAI.configured {
                 self.aiPaused = true
-                if self.playback.channel == nil, UIApplication.shared.applicationState == .active { self.runAIJobs() }
+                if self.playback.channel == nil, AppActivity.canRun { self.runAIJobs() }
             } else if self.aiRunAgain {
                 self.aiRunAgain = false; self.aiContinuations = 0
                 self.startAIRun(shown: false)

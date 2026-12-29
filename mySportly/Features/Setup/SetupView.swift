@@ -15,6 +15,14 @@ struct SetupView: View {
                     Label("Live TV, your way", systemImage: "play.tv").font(.title3.bold())
                     Text("Connect your source, choose what matters to you, and turn a crowded catalog into your own lineup.")
                 }
+                #if os(macOS)
+                if store.personal.cloudConfigured && store.personal.cloudRequested && !store.demo {
+                    Section("Already use mySportly?") {
+                        Text("Your settings and sources appear automatically when iCloud syncs. Saved provider logins come through iCloud Keychain.")
+                        MacSyncStatus()
+                    }
+                }
+                #endif
                 Section("Make It Yours") {
                     NavigationLink { LocaleSettingsView() } label: { Label("Region and Language", systemImage: "globe") }
                     NavigationLink { InterestsView() } label: { Label("Interests", systemImage: "heart") }
@@ -41,7 +49,20 @@ struct SetupView: View {
                 } footer: { Text("Imported files are read on this device\(ProviderDetailsAI.isAvailable ? ", with Apple Intelligence when needed," : "") and never uploaded. No mySportly account. Your provider connection stays in Keychain. iCloud uses your existing Apple Account when available.") }
             }
             .navigationTitle("Welcome").toolbarTitleDisplayMode(.inline)
-            .toolbar { if !store.sources.isEmpty || store.demo { ToolbarItem(placement: .confirmationAction) { Button("Done") { store.set("setup.complete", true); store.showSetup = false } } } }
+            .toolbar {
+                if !store.sources.isEmpty || store.demo {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Done") { store.set("setup.complete", true); store.showSetup = false }
+                    }
+                }
+                #if os(macOS)
+                if store.sources.isEmpty && !store.demo {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Not Now") { store.showSetup = false }
+                    }
+                }
+                #endif
+            }
             .navigationDestination(item: $found) { SourceForm(prefill: $0) }
             .fileImporter(isPresented: $picking, allowedContentTypes: ProviderFileImport.contentTypes) { result in
                 switch result {
@@ -104,9 +125,9 @@ struct SourceForm: View {
             Section("Source") {
                 TextField("Name", text: $name)
                 Picker("Connection", selection: $kind) { Text("Xtream Codes").tag(SourceKind.xtream); Text("M3U Playlist").tag(SourceKind.m3u) }.disabled(source != nil)
-                if !isFile { TextField(kind == .xtream ? "Server URL" : "Playlist URL", text: $address).textContentType(.URL).keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled() }
+                if !isFile { TextField(kind == .xtream ? "Server URL" : "Playlist URL", text: $address).textContentType(.URL).verbatimInput(url: true) }
                 if kind == .xtream {
-                    TextField("Username", text: $username).textContentType(.username).textInputAutocapitalization(.never).autocorrectionDisabled()
+                    TextField("Username", text: $username).textContentType(.username).verbatimInput()
                     SecureField("Password", text: $password).textContentType(.password)
                     Picker("Stream Format", selection: $output) { Text("HLS (.m3u8)").tag("m3u8"); Text("MPEG-TS (.ts)").tag("ts") }
                 } else {
@@ -116,13 +137,13 @@ struct SourceForm: View {
                 }
             }
             Section {
-                TextField("Optional XMLTV URL", text: $guide).keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
+                TextField("Optional XMLTV URL", text: $guide).verbatimInput(url: true)
             } header: { Text("TV Guide") } footer: {
                 Text(kind == .xtream ? "Leave blank to use your Xtream provider’s guide automatically. Enter a URL only to replace that guide." : "Leave blank to use the guide linked in your playlist, if supplied. Otherwise add an XMLTV URL.")
             }
-            Section { Stepper("Allowed connections: \(limit)", value: $limit, in: 1...8) } footer: { Text("Use the limit in your provider subscription. Xtream may supply it automatically. Multiview and recording use additional connections.") }
+            Section { Stepper("Allowed connections: \(limit)", value: $limit, in: 1...8) } footer: { Text("Use the limit in your provider subscription. Xtream may supply it automatically. Watch Two uses an additional connection.") }
             if let error { Section { Text(error).foregroundStyle(.red) } }
-            Section { Button(source == nil ? "Connect and Import" : "Save and Refresh", systemImage: "arrow.down.circle") { connect() }.disabled(name.trimmingCharacters(in: .whitespaces).isEmpty || store.importingSource != nil || readingFile || readingDetails != nil) } footer: { Text("Connection details and token-bearing URLs are stored securely. Playback and recording depend on the formats your provider supplies.") }
+            Section { Button(source == nil ? "Connect and Import" : "Save and Refresh", systemImage: "arrow.down.circle") { connect() }.disabled(name.trimmingCharacters(in: .whitespaces).isEmpty || store.importingSource != nil || readingFile || readingDetails != nil) } footer: { Text("Connection details and token-bearing URLs are stored securely. Playback depends on the formats your provider supplies.") }
         }
         .navigationTitle(source == nil ? "Add Source" : source!.name)
         .task { load() }
@@ -222,6 +243,9 @@ struct SourcesView: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(source.name).font(.headline)
                         Text("\(store.sourceChannelCounts[source.id, default: 0]) channels · \(source.host)").font(.subheadline).foregroundStyle(.secondary)
+                        if store.waitingForKeychain.contains(source.id) {
+                            Label("Waiting for iCloud Keychain", systemImage: "key").font(.caption).foregroundStyle(.secondary)
+                        }
                         if let date = store.catalog.refreshed[source.id] {
                             Text("Updated \(date.formatted(date: .abbreviated, time: .shortened))").font(.caption).foregroundStyle(.secondary)
                                 .accessibilityIdentifier("source-refresh-date")
@@ -229,7 +253,15 @@ struct SourcesView: View {
                         }
                     }
                 }
-                .swipeActions { Button("Remove", role: .destructive) { remove = source }; Button("Refresh", systemImage: "arrow.clockwise") { store.refresh(source) } }
+                .swipeActions {
+                    Button("Remove", role: .destructive) { remove = source }
+                    Button("Refresh", systemImage: "arrow.clockwise") { store.refresh(source) }
+                }
+                .contextMenu {
+                    Button("Refresh", systemImage: "arrow.clockwise") { store.refresh(source) }
+                        .disabled(store.importingSource != nil)
+                    Button("Remove Source", systemImage: "trash", role: .destructive) { remove = source }
+                }
             }
             NavigationLink { SourceForm() } label: { Label("Add Source", systemImage: "plus") }
         }

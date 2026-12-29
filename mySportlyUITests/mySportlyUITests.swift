@@ -1,3 +1,4 @@
+#if os(iOS)
 import XCTest
 import UIKit
 
@@ -56,3 +57,4 @@ final class mySportlyUITests: XCTestCase {
         add(attachment)
     }
 }
+#endif

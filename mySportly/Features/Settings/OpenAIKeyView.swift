@@ -26,7 +26,7 @@ struct OpenAIKeyView: View {
             }
             Section {
                 SecureField(openAI.configured ? "Replace Key" : "API Key", text: $key)
-                    .textContentType(.password).autocorrectionDisabled().textInputAutocapitalization(.never)
+                    .textContentType(.password).verbatimInput()
                     .accessibilityIdentifier("openai-key-field")
                 Button("Save") {
                     do { try openAI.save(key); key = ""; error = nil; store.runAIJobs(shown: true) }

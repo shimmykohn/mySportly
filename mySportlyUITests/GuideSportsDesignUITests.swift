@@ -1,3 +1,4 @@
+#if os(iOS)
 import XCTest
 import UIKit
 
@@ -56,3 +57,4 @@ import UIKit
         attachment.name = name; attachment.lifetime = .keepAlways; add(attachment)
     }
 }
+#endif

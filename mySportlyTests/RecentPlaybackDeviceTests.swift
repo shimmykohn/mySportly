@@ -42,8 +42,7 @@ import XCTest
                 let playback = PlaybackController()
                 let layer = AVPlayerLayer(player: playback.player)
                 layer.frame = CGRect(x: 0, y: 100, width: 640, height: 360)
-                let window = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows).first(where: \.isKeyWindow)
-                try XCTUnwrap(window).layer.addSublayer(layer)
+                try attachPlaybackTestLayer(layer)
                 let begin = ContinuousClock.now
                 playback.play(channel, url: try provider.playbackURL(channel, secrets: secrets), title: nil, preferredLanguage: "en")
                 let deadline = Date.now + 35

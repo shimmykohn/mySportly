@@ -64,11 +64,11 @@ struct SecondStreamPicker: View {
                     completed = search
                 } catch { /* The next request superseded this one. */ }
             }
-            .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Channels")
+            .searchable(text: $query, placement: .catalogSearch, prompt: "Channels")
             .safeAreaInset(edge: .bottom) {
                 Text(oneStreamPlan
                      ? "Your provider plan allows one stream at a time, so the second may not start."
-                     : "Plays under what’s on now with its sound off.")
+                     : "The second stream starts with its sound off.")
                     .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
                     .padding(.horizontal).padding(.vertical, 8)
             }
@@ -76,6 +76,7 @@ struct SecondStreamPicker: View {
             .toolbarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } } }
         }
+        .catalogSheet()
     }
 
     private var oneStreamPlan: Bool {

@@ -1,4 +1,9 @@
 import AVFoundation
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
 import CloudKit
 import Synchronization
 import XCTest
@@ -140,6 +145,7 @@ import XCTest
         let playback = PlaybackController()
         defer { playback.stop() }
         let start = ContinuousClock.now
+        playback.player.volume = 0
         playback.play(channel, url: try XCTUnwrap(channel.streamURL), title: "Public HLS integration check", preferredLanguage: "en")
         XCTAssertNotNil(playback.player.currentItem, "Asset loading must begin before audio activation completes")
         try await waitUntil(timeout: 35) { playback.isPlaying && playback.player.currentTime().seconds > 1 }
@@ -153,9 +159,12 @@ import XCTest
         let channel = try XCTUnwrap(SampleCatalog.snapshot().channels.first)
         let playback = PlaybackController()
         defer { playback.stop() }
+        playback.player.volume = 0
         playback.play(channel, url: try XCTUnwrap(channel.streamURL), title: "Pause during preparation", preferredLanguage: "en")
         let item = try XCTUnwrap(playback.player.currentItem)
-        playback.pause()
+        XCTAssertTrue(playback.canPause)
+        playback.toggle()
+        XCTAssertFalse(playback.canPause)
         try await waitUntil(timeout: 30) { item.status == .readyToPlay }
         try await Task.sleep(for: .milliseconds(300))
         XCTAssertFalse(playback.isPlaying)
@@ -173,6 +182,7 @@ import XCTest
     }
 
     func testPrivateCloudContainerCanBeReached() async throws {
+        try XCTSkipUnless(PersonalStore.supportsCloud, "The build needs its CloudKit entitlement.")
         let container = CKContainer(identifier: PersonalStore.cloudIdentifier)
         let status = try await container.accountStatus()
         try XCTSkipUnless(status == .available, "The device must be signed into iCloud for this integration check.")
@@ -190,4 +200,16 @@ import XCTest
         }
     }
     private enum IntegrationFailure: Error { case timedOut }
+}
+
+/// Render in the host window so the optional device checks wait for a real frame.
+@MainActor func attachPlaybackTestLayer(_ layer: AVPlayerLayer) throws {
+    #if os(macOS)
+    let view = try XCTUnwrap(NSApp.keyWindow?.contentView ?? NSApp.mainWindow?.contentView)
+    view.wantsLayer = true
+    try XCTUnwrap(view.layer).addSublayer(layer)
+    #else
+    let window = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows).first(where: \.isKeyWindow)
+    try XCTUnwrap(window).layer.addSublayer(layer)
+    #endif
 }

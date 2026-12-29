@@ -3,6 +3,53 @@ import Testing
 @testable import mySportly
 
 @MainActor @Suite(.serialized) struct AppStateTests {
+    @Test func watchIndexResolvesAlternateTitlesAndRefreshesWhenGroupingChanges() async throws {
+        let store = AppStore(inMemory: true)
+        await store.loadDemo()
+        await store.loadVOD()
+        let library = store.vod
+        await library.setLanguages(VODLanguages(choice: .all))
+        let movie = try #require(library.movie("sample.movie.1"))
+        let alternate = try #require(library.movie("sample.movie.2"))
+        let show = try #require(library.show("sample.series.1"))
+        let alternateShow = try #require(library.show("sample.series.2"))
+        let links = [alternate.rawTitle: movie.rawTitle, alternateShow.rawTitle: show.rawTitle]
+        await library.apply(VODDecisions(titles: [alternate.rawTitle: "Alternate edition"], copies: links))
+        #expect(library.versions(of: movie).map(\.id) == [alternate.id])
+        #expect(library.movie(alternate.id)?.title == "Alternate edition")
+        #expect(library.versions(of: show).map(\.id) == [alternateShow.id])
+        #expect(library.show(alternateShow.id) == alternateShow)
+        #expect(library.movie("removed") == nil && library.show("removed") == nil)
+        await library.apply(VODDecisions())
+        #expect(library.versions(of: movie).isEmpty && library.versions(of: show).isEmpty)
+        #expect(library.movie(alternate.id) == alternate)
+        #expect(library.movies.count == SampleVOD.catalog.movies.count)
+    }
+
+    @Test func lateProfileImportUpdatesBothPlayersAndClosesFirstRunSetup() async throws {
+        let store = AppStore(inMemory: true)
+        store.catalogReady = true
+        store.showSetup = true
+        let source = TVSource(name: "Synced source", kind: .xtream)
+        let values = store.personal
+        try values.set("preferences.streamQuality", StreamQuality.hd.rawValue)
+        try values.set("preferences.languages", ["es", "en"])
+        try values.set("source.\(source.id)", source)
+        store.rebuild()
+        await store.waitForCatalog()
+        #expect(!store.showSetup)
+        #expect(store.sources == [source])
+        #expect(store.languages == ["es", "en"])
+        #expect(store.playback.quality == .hd)
+        #expect(store.secondPlayback.quality == .hd)
+        let revision = store.guideRevision
+        try values.remove("preferences.streamQuality")
+        store.rebuild()
+        #expect(store.playback.quality == .automatic)
+        #expect(store.secondPlayback.quality == .automatic)
+        #expect(store.guideRevision == revision)
+    }
+
     @Test func rapidFavoriteChangesPublishOnlyTheLatestMembershipWithoutRebuildingTheGuide() async throws {
         let store = AppStore(inMemory: true)
         await store.loadDemo()

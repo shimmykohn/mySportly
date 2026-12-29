@@ -38,8 +38,6 @@ import Observation
     private(set) var genres: [String: String] = [:]
     /// The other copies (qualities, languages) folded into a movie or show, by its ID.
     private(set) var versions: [String: [String]] = [:]
-    @ObservationIgnored private var hiddenCopies: [String: Movie] = [:]
-    @ObservationIgnored private var hiddenShows: [String: Series] = [:]
     /// Which languages the shelves show, and each title's language by ID.
     @ObservationIgnored private var languages = VODLanguages()
     @ObservationIgnored private var itemLanguages: [String: String] = [:]
@@ -48,19 +46,31 @@ import Observation
     /// Titles the language choice keeps off the shelves.
     private(set) var hiddenByLanguage = (movies: 0, shows: 0)
     @ObservationIgnored private var publishGeneration = 0
-    /// Positions in `movies` and `series` by ID, for posters that look one up.
-    @ObservationIgnored private var movieIndex: [String: Int] = [:]
-    @ObservationIgnored private var showIndex: [String: Int] = [:]
+    /// One lookup for visible and alternate versions. Share the provider array
+    /// instead of storing whole movie and series records a second time by ID.
+    private struct TitleIndex<Item: VODItem>: Sendable {
+        let items: [Item]
+        let positions: [String: Int]
+
+        init(_ items: [Item] = []) {
+            self.items = items
+            positions = Dictionary(items.indices.lazy.map { (items[$0].id, $0) }, uniquingKeysWith: { first, _ in first })
+        }
+
+        subscript(_ id: String) -> Item? { positions[id].map { items[$0] } }
+    }
+    private var movieIndex = TitleIndex<Movie>()
+    private var showIndex = TitleIndex<Series>()
     /// Built the first time TMDB's titles are looked for, once per revision.
     @ObservationIgnored private var tmdbIndex: (revision: Int, movies: TMDBLibraryIndex<Movie>, shows: TMDBLibraryIndex<Series>)?
 
     var hasContent: Bool { !movies.isEmpty || !series.isEmpty }
 
-    func movie(_ id: String) -> Movie? { movieIndex[id].map { movies[$0] } ?? hiddenCopies[id] }
-    func show(_ id: String) -> Series? { showIndex[id].map { series[$0] } ?? hiddenShows[id] }
+    func movie(_ id: String) -> Movie? { movieIndex[id] }
+    func show(_ id: String) -> Series? { showIndex[id] }
     /// The other copies of a movie, for "Other Versions".
-    func versions(of movie: Movie) -> [Movie] { (versions[movie.id] ?? []).compactMap { hiddenCopies[$0] } }
-    func versions(of show: Series) -> [Series] { (versions[show.id] ?? []).compactMap { hiddenShows[$0] } }
+    func versions(of movie: Movie) -> [Movie] { (versions[movie.id] ?? []).compactMap { movieIndex[$0] } }
+    func versions(of show: Series) -> [Series] { (versions[show.id] ?? []).compactMap { showIndex[$0] } }
     /// Immutable inputs, including folded copies, to process outside the UI.
     var titleInputs: (catalogs: [UUID: VODCatalog], languages: [String: String], scope: VODLanguages) {
         (catalogs, itemLanguages, languages)
@@ -186,9 +196,9 @@ import Observation
 
     private struct Built: Sendable {
         var movies: [Movie], series: [Series], movieRows: [VODShelfRow<Movie>], seriesRows: [VODShelfRow<Series>], recent: [Movie]
-        var genres: [String: String], versions: [String: [String]], hiddenMovies: [String: Movie], hiddenSeries: [String: Series]
+        var genres: [String: String], versions: [String: [String]]
         var languages: [String: String], available: [String], hidden: (movies: Int, shows: Int)
-        var movieIndex: [String: Int], showIndex: [String: Int]
+        var movieIndex: TitleIndex<Movie>, showIndex: TitleIndex<Series>
         var franchises: [String: [Movie]]
         var genreList: [String], movieDecades: [Int], seriesDecades: [Int]
     }
@@ -200,7 +210,8 @@ import Observation
         buildTask?.cancel()
         let task = Task.detached(priority: .userInitiated) { () -> Built? in
             guard !Task.isCancelled else { return nil }
-            var movies = catalogs.flatMap(\.movies), series = catalogs.flatMap(\.series)
+            var movies = catalogs.count == 1 ? catalogs[0].movies : catalogs.flatMap(\.movies)
+            var series = catalogs.count == 1 ? catalogs[0].series : catalogs.flatMap(\.series)
             if !decisions.titles.isEmpty {
                 for index in movies.indices {
                     if index.isMultiple(of: 256), Task.isCancelled { return nil }
@@ -226,9 +237,9 @@ import Observation
                 language[show.id] = VODLanguage.detect(category: showFolders[show.id] ?? "", title: show.rawTitle)
             }
             // A copy in the user's language stands for the others.
-            let (shownMovies, movieCopies, hiddenMovies) = VODCopies.fold(movies, copies: decisions.copies) { scope.rank(language[$0.id] ?? "") }
+            let (shownMovies, movieCopies) = VODCopies.grouped(movies, copies: decisions.copies, rank: { scope.rank(language[$0.id] ?? "") })
             guard !Task.isCancelled else { return nil }
-            let (shownSeries, seriesCopies, hiddenSeries) = VODCopies.fold(series, copies: decisions.copies) { scope.rank(language[$0.id] ?? "") }
+            let (shownSeries, seriesCopies) = VODCopies.grouped(series, copies: decisions.copies, rank: { scope.rank(language[$0.id] ?? "") })
             guard !Task.isCancelled else { return nil }
             let movieShelf = shownMovies.filter { scope.includes(language[$0.id] ?? "") }
             let seriesShelf = shownSeries.filter { scope.includes(language[$0.id] ?? "") }
@@ -241,10 +252,9 @@ import Observation
             return Built(movies: shownMovies, series: shownSeries,
                          movieRows: VODShelf.rows(movieShelf, categories: movieCategories), seriesRows: VODShelf.rows(seriesShelf, categories: seriesCategories),
                          recent: VODShelf.recentMovies(movieShelf), genres: genres, versions: movieCopies.merging(seriesCopies) { a, _ in a },
-                         hiddenMovies: hiddenMovies, hiddenSeries: hiddenSeries, languages: language, available: available,
+                         languages: language, available: available,
                          hidden: (shownMovies.count - movieShelf.count, shownSeries.count - seriesShelf.count),
-                         movieIndex: Dictionary(shownMovies.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { first, _ in first }),
-                         showIndex: Dictionary(shownSeries.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { first, _ in first }),
+                         movieIndex: TitleIndex(movies), showIndex: TitleIndex(series),
                          franchises: VODFranchise.groups(shownMovies), genreList: Array(Set(genres.values)).sorted(),
                          movieDecades: VODFilter.decades(movieShelf), seriesDecades: VODFilter.decades(seriesShelf))
         }
@@ -253,7 +263,7 @@ import Observation
         buildTask = nil
         (genreList, movieDecades, seriesDecades) = (built.genreList, built.movieDecades, built.seriesDecades)
         (movies, series, movieRows, seriesRows, recentMovies) = (built.movies, built.series, built.movieRows, built.seriesRows, built.recent)
-        (genres, versions, hiddenCopies, hiddenShows) = (built.genres, built.versions, built.hiddenMovies, built.hiddenSeries)
+        (genres, versions) = (built.genres, built.versions)
         (itemLanguages, availableLanguages, hiddenByLanguage) = (built.languages, built.available, built.hidden)
         (movieIndex, showIndex) = (built.movieIndex, built.showIndex)
         franchises = built.franchises

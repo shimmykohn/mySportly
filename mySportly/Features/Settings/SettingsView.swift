@@ -12,11 +12,7 @@ struct SettingsView: View {
                 Picker("Appearance", selection: preference("preferences.appearance", fallback: "System")) { ForEach(["System", "Light", "Dark"], id: \.self) { Text($0) } }
             }
             Section {
-                Picker("Streaming Quality", selection: Binding(get: { store.playback.quality }, set: { quality in
-                    store.set("preferences.streamQuality", quality.rawValue)
-                    store.playback.quality = quality
-                    store.secondPlayback.quality = quality
-                })) {
+                Picker("Streaming Quality", selection: Binding(get: { store.playback.quality }, set: { store.set("preferences.streamQuality", $0.rawValue) })) {
                     ForEach(StreamQuality.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                 }
                 NavigationLink { PerformanceView() } label: { Label("Performance", systemImage: "gauge.with.dots.needle.50percent") }
@@ -27,7 +23,11 @@ struct SettingsView: View {
             Section("iCloud") {
                 Toggle("Sync Personal Choices", isOn: Binding(get: { store.personal.cloudRequested }, set: { store.personal.requestCloudSync($0) }))
                 if store.personal.syncChangeNeedsRelaunch { Label("Takes effect the next time you open the app.", systemImage: "info.circle").font(.footnote) }
+                #if os(macOS)
+                MacSyncStatus()
+                #else
                 Text(store.personal.cloudStatus).foregroundStyle(.secondary)
+                #endif
             }
             Section {
                 NavigationLink { OpenAIKeyView() } label: { Label("OpenAI", systemImage: "sparkles") }.accessibilityIdentifier("openai-settings")
@@ -39,6 +39,48 @@ struct SettingsView: View {
     }
     private func preference<T: Codable>(_ key: String, fallback: T) -> Binding<T> { Binding(get: { store.personal.value(key, default: fallback) }, set: { store.set(key, $0) }) }
 }
+
+#if os(macOS)
+/// Show the local result of sync, separately from the account connection.
+struct MacSyncStatus: View {
+    @Environment(AppStore.self) private var store
+    @State private var checking = false
+
+    var body: some View {
+        let profile = store.personal
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                if checking || profile.isSyncing { ProgressView().controlSize(.small) }
+                Text(profile.cloudStatus).foregroundStyle(.secondary)
+                if profile.cloudConfigured && profile.cloudRequested && !store.demo {
+                    Spacer()
+                    Button("Check iCloud") {
+                        checking = true
+                        Task {
+                            defer { checking = false }
+                            await store.checkCloudAndRestore()
+                        }
+                    }
+                    .disabled(checking || !store.catalogReady || store.importingSource != nil)
+                    .help("Check the iCloud account, reload personal choices and look for saved connections in Keychain")
+                    .accessibilityIdentifier("check-icloud")
+                }
+            }
+            if profile.cloudConfigured && !store.demo {
+                if !store.sources.isEmpty || !store.sportsLibrary.isEmpty || profile.preferenceRevision > 0 {
+                    Text("On this Mac · ^[\(store.sources.count) source](inflect: true) · ^[\(store.favorites.count) favorite](inflect: true) · \(store.sportsLibrary.count) teams and leagues")
+                        .font(.callout)
+                        .accessibilityIdentifier("mac-profile-summary")
+                }
+                if !store.waitingForKeychain.isEmpty {
+                    Label("Waiting for iCloud Keychain. You can also enter connection details in Sources.", systemImage: "key")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+}
+#endif
 
 struct LocaleSettingsView: View {
     @Environment(AppStore.self) private var store
@@ -53,13 +95,42 @@ struct LocaleSettingsView: View {
                 Text("My Lineup filters Live, Guide, Sports, and Search by your selected regions and languages. A known different language is excluded. Unknown languages can be included when the region matches; an unknown region stays in Unclassified. Choose All Channels in the filter menu to browse everything. Your saved Library remains available.")
             }
             Section {
-                ForEach(store.languages, id: \.self) { Text(Locale.current.localizedString(forLanguageCode: $0) ?? $0) }
+                ForEach(store.languages, id: \.self) { code in
+                    let name = Locale.current.localizedString(forLanguageCode: code) ?? code
+                    HStack {
+                        Text(name)
+                        #if os(macOS)
+                        Spacer()
+                        Button("Move Up", systemImage: "chevron.up") { moveLanguage(code, by: -1) }
+                            .disabled(code == store.languages.first).help("Move \(name) up")
+                        Button("Move Down", systemImage: "chevron.down") { moveLanguage(code, by: 1) }
+                            .disabled(code == store.languages.last).help("Move \(name) down")
+                        Button("Remove", systemImage: "minus.circle") {
+                            store.set("preferences.languages", store.languages.filter { $0 != code })
+                        }
+                        .help("Remove \(name)")
+                        #endif
+                    }
+                    .labelStyle(.iconOnly).buttonStyle(.borderless)
+                }
                     .onMove { from, to in var values = store.languages; values.move(fromOffsets: from, toOffset: to); store.set("preferences.languages", values) }
                     .onDelete { indices in var values = store.languages; values.remove(atOffsets: indices); store.set("preferences.languages", values) }
                 Button("Add Language") { addLanguage = true }
             } header: { Text("Preferred Channel Languages") } footer: { Text("Order languages by preference. This does not prove which audio tracks a stream supplies.") }
             Section("Preferred Regions") {
-                ForEach(store.regions, id: \.self) { Text(Locale.current.localizedString(forRegionCode: $0) ?? $0) }
+                ForEach(store.regions, id: \.self) { code in
+                    let name = Locale.current.localizedString(forRegionCode: code) ?? code
+                    HStack {
+                        Text(name)
+                        #if os(macOS)
+                        Spacer()
+                        Button("Remove", systemImage: "minus.circle") {
+                            store.set("preferences.regions", store.regions.filter { $0 != code })
+                        }
+                        .help("Remove \(name)").labelStyle(.iconOnly).buttonStyle(.borderless)
+                        #endif
+                    }
+                }
                     .onDelete { indices in var values = store.regions; values.remove(atOffsets: indices); store.set("preferences.regions", values) }
                 Button("Add Region") { addRegion = true }
                 Text("Regions describe channel editions, not your GPS location. English alone does not mean United States.").font(.footnote).foregroundStyle(.secondary)
@@ -70,10 +141,22 @@ struct LocaleSettingsView: View {
                 }
             }
         }
-        .navigationTitle("Region and Language").toolbar { EditButton() }
+        .navigationTitle("Region and Language")
+        #if os(iOS)
+        .toolbar { EditButton() }
+        #endif
         .sheet(isPresented: $addLanguage) { CodePicker(title: "Add Language", codes: Locale.LanguageCode.isoLanguageCodes.map(\.identifier), label: { Locale.current.localizedString(forLanguageCode: $0) ?? $0 }) { code in if !store.languages.contains(code) { store.set("preferences.languages", store.languages + [code]) } } }
         .sheet(isPresented: $addRegion) { CodePicker(title: "Add Region", codes: Locale.Region.isoRegions.map(\.identifier), label: { Locale.current.localizedString(forRegionCode: $0) ?? $0 }) { code in if !store.regions.contains(code) { store.set("preferences.regions", store.regions + [code]) } } }
     }
+
+    #if os(macOS)
+    private func moveLanguage(_ code: String, by distance: Int) {
+        var values = store.languages
+        guard let index = values.firstIndex(of: code), values.indices.contains(index + distance) else { return }
+        values.swapAt(index, index + distance)
+        store.set("preferences.languages", values)
+    }
+    #endif
 }
 
 struct CodePicker: View {
@@ -85,9 +168,10 @@ struct CodePicker: View {
             List(codes.filter { search.isEmpty || label($0).localizedCaseInsensitiveContains(search) || $0.localizedCaseInsensitiveContains(search) }.sorted { label($0) < label($1) }, id: \.self) { code in
                 Button(label(code)) { choose(code); dismiss() }.foregroundStyle(.primary)
             }
-            .searchable(text: $search, placement: .navigationBarDrawer(displayMode: .always)).navigationTitle(title).toolbarTitleDisplayMode(.inline)
+            .searchable(text: $search, placement: .catalogSearch).navigationTitle(title).toolbarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } } }
         }
+        .catalogSheet()
     }
 }
 
@@ -166,7 +250,7 @@ private struct PerformanceView: View {
                     Label("Share Timings", systemImage: "square.and.arrow.up")
                 }
             } footer: { Text("These numbers stay on this device until you share them. The report leaves out titles, channel names, addresses and sign-in details.") }
-        }.navigationTitle("Performance").navigationBarTitleDisplayMode(.inline)
+        }.navigationTitle("Performance").toolbarTitleDisplayMode(.inline)
     }
 
     private func report(_ launch: [Reading], _ primary: [Reading], _ secondary: [Reading]) -> String {

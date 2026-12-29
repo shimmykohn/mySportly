@@ -21,6 +21,11 @@ struct WatchView: View {
                     ForEach(Shelf.allCases) { Text($0.rawValue).tag($0) }
                 }
                 .pickerStyle(.segmented)
+                #if os(macOS)
+                .labelsHidden()
+                .frame(maxWidth: 320)
+                .frame(maxWidth: .infinity)
+                #endif
                 .padding(.horizontal)
                 .accessibilityIdentifier("watch-shelf")
 
@@ -38,8 +43,8 @@ struct WatchView: View {
         .overlay { emptyState }
         .navigationTitle("Watch")
         .toolbar {
-            if library.refreshing { ToolbarItem(placement: .topBarTrailing) { ProgressView() } }
-            ToolbarItem(placement: .topBarTrailing) { filterMenu(library) }
+            if library.refreshing { ToolbarItem(placement: .primaryAction) { ProgressView() } }
+            ToolbarItem(placement: .primaryAction) { filterMenu(library) }
         }
         .refreshable { await store.loadVOD(force: true) }
         .task(id: store.personal.sourceRevision) { await store.loadVOD() }
@@ -273,24 +278,15 @@ private struct ShelfRow<Content: View, All: View>: View {
     @ViewBuilder let all: All
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        CatalogShelf(title: title, spacing: 12) {
             NavigationLink { all } label: {
                 HStack(spacing: 4) {
-                    Text(title).font(.headline)
+                    Text(title)
                     Image(systemName: "chevron.forward").font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
                 }
             }
             .buttonStyle(.plain)
-            .padding(.horizontal)
-            .accessibilityAddTraits(.isHeader)
-            ScrollView(.horizontal) {
-                LazyHStack(alignment: .top, spacing: 12) { content }
-                    .scrollTargetLayout()
-                    .padding(.horizontal)
-            }
-            .scrollIndicators(.hidden)
-            .scrollTargetBehavior(.viewAligned)
-        }
+        } content: { content }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(identifier)
     }
@@ -311,7 +307,7 @@ struct VODGrid: View {
             .padding()
         }
         .navigationTitle(title)
-        .navigationBarTitleDisplayMode(.inline)
+        .toolbarTitleDisplayMode(.inline)
     }
 }
 

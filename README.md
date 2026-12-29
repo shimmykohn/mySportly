@@ -1,6 +1,6 @@
 # mySportly
 
-A native SwiftUI live TV app for iPhone and iPad that turns a huge channel catalog into an Apple TV–style Home built around the teams, leagues and channels you care about.
+A native SwiftUI live TV app for Mac, iPhone and iPad. Home brings together games, listings and live channels for the teams and leagues you follow.
 
 <p align="center">
   <img src="docs/screenshots/home.png" alt="Home, with a followed team's live game as the hero" width="30%">
@@ -14,20 +14,43 @@ A native SwiftUI live TV app for iPhone and iPad that turns a huge channel catal
 
 - **Follow teams, not channel numbers.** Home leads with your team's live game, then what's on later across your leagues and favorite channels.
 - **Bring your own source.** Connect an Xtream Codes or M3U provider you already use. mySportly ships no channels, streams or accounts of its own.
-- **Private by design.** Provider logins and API keys stay in the device Keychain, catalogs are encrypted on device, and there is no mySportly server.
-- **Native throughout.** SwiftUI, AVKit playback with AirPlay and Picture in Picture, iCloud sync for your follows, and an adaptive iPad layout.
+- **Private by design.** Keychain protects provider logins and API keys. Catalogs are encrypted on each device. There is no mySportly server.
+- **Native throughout.** SwiftUI, AVKit playback with AirPlay and Picture in Picture, iCloud sync, an adaptive iPad layout and a dedicated Mac player window.
 
-Targets iOS and iPadOS 27.0+ and builds with Xcode 27.1 or later.
+Targets macOS, iOS and iPadOS 27.0+ and builds with Xcode 27.1 or later.
 
 ## Open and run
 
-Open `mySportly.xcodeproj`, choose the **mySportly** scheme, and select an iPhone or iPad running iOS 27 or later (or the iOS Simulator). Use the existing development team or your own signing team.
+Open `mySportly.xcodeproj`, choose the **mySportly** scheme, and select **My Mac**, an iPhone or iPad, or an iOS simulator. To use the existing iCloud library, sign with the development team that owns the app and its iCloud container.
 
 The first launch offers **Connect a Source** and **Explore Sample Catalog**. Enter provider credentials in the app. Sample channels and schedules are explicitly labeled; their player opens Apple’s public HLS test stream. Add the launch argument `--demo` for an isolated, in-memory sample profile during UI testing (`--demo-sports-api-check` adds a live sample game, `--demo-home-follows` follows the Knicks, adds the NBA and favorites a sample channel).
 
+## On Mac
+
+<p align="center">
+  <img src="docs/screenshots/mac-home.png" alt="Mac Home with a sample live game and favorite channel in the sidebar" width="48%">
+  &nbsp;
+  <img src="docs/screenshots/mac-guide.png" alt="The Mac Guide showing five hours of sample programming" width="48%">
+</p>
+
+The sidebar includes Guide and up to eight favorite channels. The guide timeline fits two to six hours across the window. Use the arrows to browse later hours or switch to the list in the toolbar. Click a channel to watch, click a program for details, or right-click for more actions.
+
+My Stuff shows synced Watch Later bookmarks immediately. Opening a bookmark loads the movie and TV catalog on demand. If a title has disappeared, you can refresh the catalog or remove the bookmark from its context menu.
+
+The player opens in its own resizable window. Watch Two stacks the feeds in tall windows and puts them side by side in wide ones. Use **Mini Player** to keep watching in the library. Closing the player window stops playback.
+
+| Keys | Action |
+| --- | --- |
+| ⌘1 / ⌘2 / ⌘3 / ⌘4 | Home / My Stuff / Watch / Guide |
+| ⌘F | Search |
+| ⌘, | Settings |
+| ⌘R | Refresh movies and shows in Watch, or refresh sources elsewhere |
+| ⌘P / ⇧⌘P | Pause or play / Show Player |
+| ⇧⌘S / ⌘. | Switch the audible feed in Watch Two / Stop playback |
+
 ## The app
 
-- **Four tabs: Home · My Stuff · Watch · Search**, with an adaptive iPad sidebar. The Guide opens from Home (toolbar button, or the **On Now** header). Settings opens from the profile button on Home and holds Sources, Region and Language, Appearance, iCloud sync, OpenAI and TMDB.
+- **On iPhone and iPad**, the four tabs are Home, My Stuff, Watch and Search, with an adaptive iPad sidebar. The Guide opens from Home using the toolbar button or the **On Now** header. Settings opens from the profile button on Home.
 - **Home** is Apple TV–inspired: a hero of up to three pages (a followed team's live game, then its game later today, then the biggest live or upcoming game in an added league by matching streams, then a live program on a favorite channel), **Your Teams**, one row per added league (live and next 24 hours, without repeating Your Teams), **Your Channels**, and **On Now** (up to twelve live programs from the head of your lineup beyond your favorites; its header opens the Guide). Long-pressing a game, channel or listing offers Watch, Follow, Favorite, Hide Channel and details. Game art uses colors taken from both team logos, with the logos on Liquid Glass. Rows with nothing to show are hidden; with nothing followed, Home shows one prompt to follow teams and leagues. Home is built by `HomeContent.build` from the launch snapshot first and updates when guide matching finishes; it makes no data request or model call.
 - **Player** opens when you pick a feed. On a live game card with multiple streams, the antenna opens the list before playback. The app resolves its address in the background, then prepares the stream and audio together. Portrait shows native AVKit controls, AirPlay, Picture in Picture, the program and a favorite heart. Swipe down or tap the chevron to minimize. Temporary failures get up to three reconnects on the same feed. A rejected or silent connection frees its player item. Try Again reopens your selection. Use Streams to choose a different feed, including in landscape or Watch Two. If audio plays without video, you can keep listening or choose another feed.
 - **Performance** in Settings shows device-local launch and playback timings, including time to the first video frame, stalls and reconnects. Share Timings contains measurements and counts only, without channel names, media addresses or login details.
@@ -38,8 +61,8 @@ The first launch offers **Connect a Source** and **Explore Sample Catalog**. Ent
 - **Follow model:** **Follow** a team, **Add** a league, **Favorite** a channel. My Stuff lists Teams, Leagues and Channels with swipe to remove; team and league pages show upcoming games on your lineup. Followed teams can notify you when a game starts (off by default, per team). A one-time, non-destructive migration turned older saves into follows and favorites. "Hide Channel" stays in channel context menus.
 - **Titles:** every screen uses the standard (inline) navigation title; shelf headers use the Headline text style.
 - **Search:** recent searches and short Liquid Glass browse buttons (Sports, News, Movies, Kids, your leagues, common sports) before typing; instant local results grouped as **Teams**, **Live Now** and **Channels** while typing. With an OpenAI key, submitting a multiword query after local channel, sports and title searches find nothing can ask the Decisions API to interpret it. Typing alone stays local to search and the provider catalog.
-- **Guide** (pushed from Home; `mysportly://guide` opens it there): current/tonight/date guide, list and iPad timeline, program details with Watch Live. Xtream imports its own EPG when the optional XMLTV field is blank; missing guide mappings are recovered locally from unique same-source/country names, quality variants, provider mappings and local call signs.
-- **Sources:** Xtream Codes and M3U URL/file import, XMLTV guide, encrypted local catalog, Keychain credentials, cancel/refresh/remove. Automatic refresh keeps a daily playlist and a six-hour guide update with retry backoff and OS-scheduled background processing. A guide-only refresh can reuse the current channel directory. A favorite change updates membership and ranking without rebuilding the guide.
+- **Guide** opens from `mysportly://guide` and supports Now, Tonight or a chosen date. Mac and iPad offer a timeline alongside the list. Xtream imports its own EPG when the optional XMLTV field is blank. Local matching can recover missing guide mappings.
+- **Sources** supports Xtream Codes, M3U URLs and files, and XMLTV guides. The app schedules daily playlist and six-hour guide updates with retry backoff. Mac checks for due updates while running and on relaunch. iOS and iPadOS use system background processing. A guide-only refresh can reuse the current channel directory. A favorite change updates membership and ranking without rebuilding the guide.
 - **Instant launch:** reopening shows the first screen from a small sealed launch snapshot (favorites, recents, the feeds of Home's games, the head of the lineup and their next 24 hours of listings, plus Home's games). The full catalog then decodes and prepares in the background, reusing saved metadata and guide-match stages when their input fingerprints match. Saved listings keep only now through +3 days. Debug builds print a `[Launch]` timeline measured from the kernel's process start. Measurements are in `docs/product/evidence/instant-launch-2026-11/baseline.md`.
 - **Optional OpenAI assistance** uses a key stored in this device’s Keychain. Local rules handle straightforward names, strict duplicates and clear matchups. Uncertain sports listings come first. When a key is set, the app can ask about unresolved channel categories, possible copies and unclear channel or movie titles in your selected regions and languages. Check Now starts a review. Review Entire Lineup expands the work to other eligible items and may cost more. The app schedules up to three requests together, stops starting new batches during playback and saves progress between runs.
 - **How answers are used** follows the existing GPT-6 Luna integration. Choice questions for games and searches use the [Decisions API](https://developers.openai.com/api/reference/resources/decisions/methods/create). Names, categories and title copies use the [Responses API](https://developers.openai.com/api/docs/models/gpt-6-luna) with a strict schema. The app checks names against the original labels and matches answers to local rows. Manual names, splits and corrections take priority. Name, duplicate and game answers stay in the encrypted local cache. Category placements sync with personal choices. Settings shows estimated token costs. The player works without an OpenAI key.
@@ -47,7 +70,9 @@ The first launch offers **Connect a Source** and **Explore Sample Catalog**. Ent
 
 ## Integration setup
 
-The app uses no mySportly account. CloudKit uses `iCloud.app.iska.mysportly`. Existing personal data stays local when cloud initialization fails. **Sync Personal Choices** takes effect after closing and reopening the app. Source secrets and the OpenAI key use the Keychain; provider caches are encrypted and excluded from backup.
+Sign in to the same iCloud account on each device. **Settings → Sync Personal Choices** uses the private production CloudKit container `iCloud.app.iska.mysportly` for source records, favorites, teams and leagues, Watch Later, viewing progress, saved history and preferences such as region, language, appearance and streaming quality. Changes to the sync switch take effect after quitting and reopening the app. Existing personal data stays local if iCloud is unavailable.
+
+On Mac, **Settings → Check iCloud** checks account availability, reloads changes that have arrived and looks for connections in Keychain. CloudKit controls when new records arrive. Provider credentials can follow through iCloud Keychain. If they arrive later than the source records, the app retries automatically. Use **Sources** to enter missing details. Each device rebuilds its own encrypted catalog. Downloaded video, imported playlist files, the OpenAI key and the TMDB token stay on the device.
 
 ## Internal TestFlight builds
 
@@ -64,5 +89,13 @@ swift test --scratch-path /private/tmp/mysportly-core-build --disable-sandbox
 ```
 
 UI and app tests run from the **mySportly** scheme on the iOS Simulator or a device, with `-parallel-testing-enabled NO`. Simulator launch timings include accessibility automation that XCUITest enables, so launch budgets are judged on devices.
+
+On a signed Mac build, run the integration suite with the command below. The tests use temporary Keychain data and public sample media. The CloudKit test checks read access to the signed-in account's private container. To exercise the native windows and keyboard commands with the sample catalog, select `mySportlyUITests/MacWorkspaceTests` in Xcode on a Mac with UI automation enabled.
+
+```sh
+xcodebuild -project mySportly.xcodeproj -scheme mySportly -destination 'platform=macOS' \
+  -parallel-testing-enabled NO -only-testing:mySportlyTests/MacIntegrationTests \
+  -only-testing:mySportlyTests/DeviceIntegrationTests test
+```
 
 The opt-in provider tests read a one-use `mySportly-provider-check.json` from the test host's temporary directory and delete that input afterward. Never put real credentials or API keys in source, launch arguments, or test fixtures; AI tests use recorded responses shaped like the documented API.

@@ -1,3 +1,4 @@
+#if os(iOS)
 import XCTest
 
 /// Physical-device check with the normal app and its saved catalog. The app
@@ -7,7 +8,7 @@ import XCTest
         #if targetEnvironment(simulator)
         // XCUITest turns on accessibility automation, which inflates simulator launches by seconds.
         throw XCTSkip("The launch budget is judged on a physical device.")
-        #endif
+        #else
         continueAfterFailure = false
         let app = XCUIApplication()
         // The first launch after an update writes the launch snapshot; the
@@ -26,5 +27,7 @@ import XCTest
         print("[LaunchBudget] first_interactive_ms=\(ms)")
         XCTAssertGreaterThan(ms, 0)
         XCTAssertLessThanOrEqual(ms, 1500)
+        #endif
     }
 }
+#endif

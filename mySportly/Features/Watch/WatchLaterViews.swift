@@ -67,6 +67,9 @@ struct WatchLaterSection: View {
         Section("Watch Later") {
             ForEach(items) { item in
                 Group {
+                    #if os(macOS)
+                    NavigationLink { SavedTitleView(item: item) } label: { label(item) }
+                    #else
                     if item.kind == .movie, let movie = store.vod.movie(item.itemID) {
                         NavigationLink { MovieDetailView(movie: movie) } label: { label(item) }
                     } else if item.kind == .show, let show = store.vod.show(item.itemID) {
@@ -74,6 +77,7 @@ struct WatchLaterSection: View {
                     } else {
                         label(item).foregroundStyle(store.vod.state == .ready ? .secondary : .primary)
                     }
+                    #endif
                 }
                 .swipeActions { Button("Remove", role: .destructive) { store.removeFromWatchLater(item.itemID) } }
                 .contextMenu {
@@ -82,8 +86,9 @@ struct WatchLaterSection: View {
                 .accessibilityIdentifier("my-stuff-later-\(item.itemID)")
             }
         }
-        // The catalog decides which saved titles can open.
+        #if os(iOS)
         .task { await store.loadVOD() }
+        #endif
     }
 
     private func label(_ item: WatchLaterItem) -> some View {
@@ -97,3 +102,51 @@ struct WatchLaterSection: View {
         }
     }
 }
+
+#if os(macOS)
+/// A synced bookmark already contains the title, year and poster. Browsing
+/// My Stuff shouldn't fetch and index every movie and series from a provider.
+private struct SavedTitleView: View {
+    @Environment(AppStore.self) private var store
+    let item: WatchLaterItem
+    @State private var loading = true
+
+    var body: some View {
+        let library = store.vod
+        let connected = store.sources.contains { $0.id == item.sourceID }
+        Group {
+            if !connected {
+                ContentUnavailableView("Source Unavailable", systemImage: "antenna.radiowaves.left.and.right",
+                                       description: Text("Check the saved source in Settings."))
+            } else if item.kind == .movie, let movie = library.movie(item.itemID) {
+                MovieDetailView(movie: movie)
+            } else if item.kind == .show, let show = library.show(item.itemID) {
+                SeriesDetailView(show: show)
+            } else if loading || library.refreshing {
+                ProgressView("Opening \(item.title)…")
+            } else {
+                ContentUnavailableView {
+                    Label("Title Unavailable", systemImage: "film")
+                } description: {
+                    Text(library.isFailed || library.refreshProblem != nil
+                         ? "The movie and TV catalog couldn’t be refreshed."
+                         : "This title is missing from your provider’s current catalog.")
+                } actions: {
+                    Button("Refresh Catalog") { Task { await load(force: true) } }
+                }
+                .accessibilityIdentifier("saved-title-unavailable")
+            }
+        }
+        .navigationTitle(item.title)
+        .task(id: store.personal.sourceRevision) {
+            if connected { await load() }
+        }
+    }
+
+    private func load(force: Bool = false) async {
+        loading = true
+        await store.loadVOD(force: force)
+        if !Task.isCancelled { loading = false }
+    }
+}
+#endif

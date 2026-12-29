@@ -1,3 +1,4 @@
+#if os(iOS)
 import XCTest
 import UIKit
 
@@ -27,7 +28,12 @@ import UIKit
         XCTAssertFalse(app.buttons["Next Channel"].exists, "The player has no channel stepping")
         XCTAssertFalse(app.buttons["Previous Channel"].exists, "The player has no channel stepping")
         XCUIDevice.shared.orientation = .landscapeLeft
-        XCTAssertTrue(title.waitForNonExistence(timeout: 5), "Landscape shows only the video")
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            XCTAssertTrue(title.waitForExistence(timeout: 5), "Regular-height iPad windows keep the program details")
+            XCTAssertTrue(app.buttons["close-player"].exists)
+        } else {
+            XCTAssertTrue(title.waitForNonExistence(timeout: 5), "Compact landscape shows only the video")
+        }
         capture("Player landscape")
         XCUIDevice.shared.orientation = .portrait
         XCTAssertTrue(title.waitForExistence(timeout: 5))
@@ -51,9 +57,7 @@ import UIKit
         let add = app.buttons["add-second-stream"].firstMatch
         XCTAssertTrue(add.waitForExistence(timeout: 10))
         add.tap()
-        let search = app.searchFields.firstMatch
-        XCTAssertTrue(search.waitForExistence(timeout: 5))
-        search.tap(); search.typeText("Movies")
+        app.searchPicker("Movies")
         let movies = app.buttons["second-channel-sample.3"].firstMatch
         XCTAssertTrue(movies.waitForExistence(timeout: 5))
         movies.tap()
@@ -82,3 +86,4 @@ import UIKit
         attachment.name = name; attachment.lifetime = .keepAlways; add(attachment)
     }
 }
+#endif

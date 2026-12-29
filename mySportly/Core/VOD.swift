@@ -575,6 +575,15 @@ public enum VODCopies {
     /// `rank` picks the lead among copies (lower is better, e.g. a copy in
     /// the user's language); ties go to the title the others point at.
     public static func fold<Item: VODItem & RawTitled>(_ items: [Item], copies: [String: String], rank: (Item) -> Int = { _ in 0 }) -> (shown: [Item], versions: [String: [String]], hidden: [String: Item]) {
+        var hidden: [String: Item] = [:]
+        let rows = grouped(items, copies: copies, rank: rank) { hidden[$0.id] = $0 }
+        return (rows.shown, rows.versions, hidden)
+    }
+
+    /// The library already indexes all titles, including alternate versions.
+    /// Keep only positions while grouping, and skip allocating singleton groups.
+    static func grouped<Item: VODItem & RawTitled>(_ items: [Item], copies: [String: String],
+                                                  rank: (Item) -> Int, onHidden: (Item) -> Void = { _ in }) -> (shown: [Item], versions: [String: [String]]) {
         // Union of the AI's links and the plain matches.
         var parent = Array(items.indices)
         func root(_ i: Int) -> Int { var i = i; while parent[i] != i { parent[i] = parent[parent[i]]; i = parent[i] }; return i }
@@ -588,20 +597,34 @@ public enum VODCopies {
                 if let other = first[key] { join(index, other) } else { first[key] = index }
             }
         }
-        var groups: [Int: [Item]] = [:]
-        for index in items.indices { groups[root(index), default: []].append(items[index]) }
-        var shownIDs = Set<String>(), versions: [String: [String]] = [:], hidden: [String: Item] = [:]
-        for members in groups.values {
-            let pointedAt = Set(members.compactMap { copies[$0.rawTitle] })
-            let best = members.map(rank).min() ?? 0
-            let leads = members.filter { rank($0) == best }
-            let lead = leads.first { pointedAt.contains($0.rawTitle) } ?? leads[0]
-            shownIDs.insert(lead.id)
-            let others = members.filter { $0.id != lead.id }
-            if !others.isEmpty { versions[lead.id] = others.map(\.id) }
-            for other in others { hidden[other.id] = other }
+        var groups: [Int: [Int]] = [:]
+        for index in items.indices {
+            let first = root(index)
+            if index != first { groups[first, default: [first]].append(index) }
         }
-        return (items.filter { shownIDs.contains($0.id) }, versions, hidden)
+        guard !groups.isEmpty else { return (items, [:]) }
+        var hidden = Set<Int>(), versions: [String: [String]] = [:]
+        for members in groups.values {
+            let pointedAt = Set(members.compactMap { copies[items[$0].rawTitle] })
+            // Equal ranks keep provider order, with a preference for the named lead.
+            var lead = members[0], best = rank(items[lead])
+            for index in members.dropFirst() {
+                let score = rank(items[index])
+                if score < best || (score == best && pointedAt.contains(items[index].rawTitle) && !pointedAt.contains(items[lead].rawTitle)) {
+                    lead = index
+                    best = score
+                }
+            }
+            for index in members where items[index].id != items[lead].id {
+                hidden.insert(index)
+                versions[items[lead].id, default: []].append(items[index].id)
+                onHidden(items[index])
+            }
+        }
+        var shown: [Item] = []
+        shown.reserveCapacity(items.count - hidden.count)
+        for index in items.indices where !hidden.contains(index) { shown.append(items[index]) }
+        return (shown, versions)
     }
 
     /// One key for plainly the same title: its TMDB id, else its cleaned

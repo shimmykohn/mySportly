@@ -3,6 +3,8 @@ import SwiftUI
 extension EnvironmentValues {
     /// Space the hero's art runs under at the top (status and navigation bars).
     @Entry var heroTopInset: CGFloat = 0
+    /// A wide Mac window has room for artwork beside the headline.
+    @Entry var heroWidth: CGFloat = 0
 }
 
 /// Edge to edge, as in the TV app: each page's colors run up under the bars
@@ -12,27 +14,62 @@ struct HomeHeroPager: View {
     /// The most recent unfinished movie or episode, as the first page.
     var continuing: WatchProgress?
     var topInset: CGFloat = 0
+    #if os(macOS)
+    @State private var selection = 0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    #else
     @Environment(\.horizontalSizeClass) private var sizeClass
+    #endif
 
     var body: some View {
         let pages = items.count + (continuing == nil ? 0 : 1)
-        TabView {
-            if let continuing {
-                HeroContinuePage(item: continuing).playerSource("hero.continue")
-            }
-            ForEach(items) { item in
-                Group {
-                    switch item {
-                    case .game(let game): HeroGamePage(game: game)
-                    case .channel(let channel): HeroChannelPage(item: channel)
-                    }
+        #if os(macOS)
+        let current = min(selection, max(0, pages - 1))
+        GeometryReader { geometry in
+            ZStack {
+                if let continuing, current == 0 {
+                    HeroContinuePage(item: continuing)
+                } else if !items.isEmpty {
+                    page(items[current - (continuing == nil ? 0 : 1)])
                 }
-                .playerSource("hero.\(item.id)")
             }
+            .environment(\.heroWidth, geometry.size.width >= 680 ? geometry.size.width : 0)
+        }
+        .frame(height: 312)
+        .overlay(alignment: .bottomTrailing) {
+            if pages > 1 {
+                HStack(spacing: 10) {
+                    Button("Previous", systemImage: "chevron.left") { selection = (current + pages - 1) % pages }
+                        .accessibilityIdentifier("hero-previous")
+                    Text("\(current + 1) / \(pages)").monospacedDigit().font(.callout.weight(.medium))
+                    Button("Next", systemImage: "chevron.right") { selection = (current + 1) % pages }
+                        .accessibilityIdentifier("hero-next")
+                }
+                .labelStyle(.iconOnly)
+                .buttonStyle(.glass)
+                .foregroundStyle(.white)
+                .padding(.trailing, 20).padding(.bottom, 66)
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: current)
+        .onChange(of: pages) { _, _ in selection = current }
+        #else
+        TabView {
+            if let continuing { HeroContinuePage(item: continuing).playerSource("hero.continue") }
+            ForEach(items) { item in page(item).playerSource("hero.\(item.id)") }
         }
         .tabViewStyle(.page(indexDisplayMode: pages > 1 ? .always : .never))
         .environment(\.heroTopInset, topInset)
         .frame(height: (sizeClass == .regular ? 460 : 380) + topInset)
+        #endif
+    }
+
+    @ViewBuilder private func page(_ item: HomeHero) -> some View {
+        switch item {
+        case .game(let game): HeroGamePage(game: game)
+        case .channel(let channel): HeroChannelPage(item: channel)
+        }
     }
 }
 
@@ -41,20 +78,25 @@ struct HeroGameArt: View {
     let away: SportsTeam?
     let home: SportsTeam?
     @Environment(\.heroTopInset) private var topInset
+    @Environment(\.heroWidth) private var width
     @State private var awayColor: Color?
     @State private var homeColor: Color?
 
     var body: some View {
+        let large = width > 0
+        let size: CGFloat = large ? min(width * 0.115, 104) : 56
         LinearGradient(colors: [awayColor ?? Color.secondary.opacity(0.35), homeColor ?? Color.secondary.opacity(0.2)],
                        startPoint: .topLeading, endPoint: .bottomTrailing)
-            .overlay(alignment: .top) {
+            .overlay(alignment: large ? .trailing : .top) {
                 HStack(spacing: 24) {
-                    SportsLogo(url: away?.logo, size: 56)
-                    SportsLogo(url: home?.logo, size: 56)
+                    SportsLogo(url: away?.logo, size: size)
+                    SportsLogo(url: home?.logo, size: size)
                 }
-                .padding(.horizontal, 22).padding(.vertical, 12)
+                .padding(.horizontal, 22).padding(.vertical, large ? 18 : 12)
                 .glassEffect(in: .rect(cornerRadius: 24))
-                .padding(.top, 18 + topInset)
+                .padding(.top, large ? 0 : 18 + topInset)
+                .padding(.trailing, large ? width * 0.07 : 0)
+                .padding(.bottom, large ? 84 : 0)
             }
             .task(id: away?.logo) { awayColor = await color(away?.logo) }
             .task(id: home?.logo) { homeColor = await color(home?.logo) }
@@ -68,6 +110,7 @@ struct HeroGameArt: View {
 
 struct HeroGamePage: View {
     @Environment(AppStore.self) private var store
+    @Environment(\.heroWidth) private var width
     let game: HomeGame
 
     var body: some View {
@@ -78,7 +121,7 @@ struct HeroGamePage: View {
         } details: {
             HomeGameBadge(game: game)
             Text("\(away?.libraryItem.name ?? "Away") at \(home?.libraryItem.name ?? "Home")")
-                .font(.title3.bold()).lineLimit(2)
+                .font(width > 0 ? .largeTitle.bold() : .title3.bold()).lineLimit(2)
             if let league = store.homeSports.leagues[game.game.leagueID] { Text(league.name).font(.subheadline).opacity(0.85) }
         } actions: {
             let canPlay = game.state == .live && store.canPlayGame(game.game)
@@ -115,6 +158,7 @@ struct HeroGamePage: View {
 struct HeroChannelPage: View {
     @Environment(AppStore.self) private var store
     @Environment(\.heroTopInset) private var topInset
+    @Environment(\.heroWidth) private var width
     let item: HomeChannel
 
     var body: some View {
@@ -122,13 +166,16 @@ struct HeroChannelPage: View {
             let favorite = store.flag(channel, "favorite")
             HeroCard {
                 LinearGradient(colors: [Color.accentColor.opacity(0.55), Color.secondary.opacity(0.25)], startPoint: .topLeading, endPoint: .bottomTrailing)
-                    .overlay(alignment: .top) {
-                        ChannelLogo(url: channel.logo).frame(width: 130, height: 76)
-                            .glassEffect(in: .rect(cornerRadius: 22)).padding(.top, 18 + topInset)
+                    .overlay(alignment: width > 0 ? .trailing : .top) {
+                        ChannelLogo(url: channel.logo).frame(width: width > 0 ? 184 : 130, height: width > 0 ? 110 : 76)
+                            .glassEffect(in: .rect(cornerRadius: 22))
+                            .padding(.top, width > 0 ? 0 : 18 + topInset)
+                            .padding(.trailing, width * 0.11)
+                            .padding(.bottom, width > 0 ? 84 : 0)
                     }
             } details: {
                 Text(store.name(channel)).font(.subheadline).opacity(0.85)
-                Text(item.program?.title ?? store.name(channel)).font(.title3.bold()).lineLimit(2)
+                Text(item.program?.title ?? store.name(channel)).font(width > 0 ? .largeTitle.bold() : .title3.bold()).lineLimit(2)
             } actions: {
                 Button("Watch", systemImage: "play.fill") { store.play(channel, source: "hero.channel.\(channel.id)") }
                     .buttonStyle(.glassProminent)
@@ -149,6 +196,7 @@ struct HeroChannelPage: View {
 /// Full-bleed artwork with the title and actions over it. The art darkens
 /// behind the text, then fades out into the page so the colors run on down.
 struct HeroCard<Art: View, Details: View, Actions: View>: View {
+    @Environment(\.heroWidth) private var width
     @ViewBuilder let art: Art
     @ViewBuilder let details: Details
     @ViewBuilder let actions: Actions
@@ -157,9 +205,12 @@ struct HeroCard<Art: View, Details: View, Actions: View>: View {
     var body: some View {
         art
             .overlay {
-                LinearGradient(stops: [.init(color: .clear, location: 0.3), .init(color: .black.opacity(0.55), location: 0.85)],
-                               startPoint: .top, endPoint: .bottom)
-                    .allowsHitTesting(false)
+                if width > 0 {
+                    LinearGradient(colors: [.black.opacity(0.68), .black.opacity(0.42), .clear], startPoint: .leading, endPoint: .trailing)
+                } else {
+                    LinearGradient(stops: [.init(color: .clear, location: 0.3), .init(color: .black.opacity(0.55), location: 0.85)],
+                                   startPoint: .top, endPoint: .bottom)
+                }
             }
             .mask {
                 VStack(spacing: 0) {
@@ -167,14 +218,18 @@ struct HeroCard<Art: View, Details: View, Actions: View>: View {
                     LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom).frame(height: Self.fade)
                 }
             }
-            .overlay(alignment: .bottomLeading) {
-                VStack(alignment: .leading, spacing: 6) {
+            .overlay(alignment: width > 0 ? .leading : .bottomLeading) {
+                VStack(alignment: .leading, spacing: width > 0 ? 10 : 6) {
                     details
                     HStack(spacing: 10) { actions }.padding(.top, 4)
+                        #if os(macOS)
+                        .controlSize(width > 0 ? .large : .regular)
+                        #endif
                 }
                 .foregroundStyle(.white)
-                .padding(.horizontal, 20)
-                .padding(.bottom, Self.fade - 8)
+                .frame(maxWidth: width > 0 ? width * 0.52 : nil, alignment: .leading)
+                .padding(.horizontal, width > 0 ? 32 : 20)
+                .padding(.bottom, width > 0 ? 48 : Self.fade - 8)
             }
             .accessibilityElement(children: .contain)
     }
@@ -184,6 +239,7 @@ struct HeroCard<Art: View, Details: View, Actions: View>: View {
 /// With TMDB, its best backdrop and title logo, held still.
 struct HeroContinuePage: View {
     @Environment(AppStore.self) private var store
+    @Environment(\.heroWidth) private var width
     let item: WatchProgress
     /// TMDB's details, for the item they were found for.
     @State private var art: (itemID: String, title: TMDBTitle?)?
@@ -212,7 +268,7 @@ struct HeroContinuePage: View {
         } details: {
             Label("Continue Watching", systemImage: "play.circle.fill").font(.caption.weight(.semibold)).opacity(0.9)
             TitleLogo(url: tmdb?.logoURL, title: item.title, maxWidth: 220, maxHeight: 64) {
-                Text(item.title).font(.title3.bold()).lineLimit(2)
+                Text(item.title).font(width > 0 ? .largeTitle.bold() : .title3.bold()).lineLimit(2)
             }
             if !item.subtitle.isEmpty { Text(item.subtitle).font(.subheadline).opacity(0.85).lineLimit(1) }
             HStack(spacing: 8) {

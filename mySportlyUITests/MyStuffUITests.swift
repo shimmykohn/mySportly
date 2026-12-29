@@ -1,3 +1,4 @@
+#if os(iOS)
 import XCTest
 import UIKit
 
@@ -15,9 +16,7 @@ import UIKit
         app.selectMainTab("My Stuff")
         XCTAssertTrue(app.staticTexts["Nothing Here Yet"].waitForExistence(timeout: 10))
         app.buttons["my-stuff-add"].tap()
-        let search = app.searchFields.firstMatch
-        XCTAssertTrue(search.waitForExistence(timeout: 5))
-        search.tap(); search.typeText("Knicks")
+        app.searchPicker("Knicks")
         let follow = app.buttons["follow-New York Knicks"].firstMatch
         XCTAssertTrue(follow.waitForExistence(timeout: 5)); follow.tap()
         XCTAssertTrue(app.buttons["Following New York Knicks"].waitForExistence(timeout: 5))
@@ -46,6 +45,8 @@ import UIKit
         app.launchArguments = ["--demo", "--demo-home-follows"]
         app.launch()
         app.waitForSavedCatalog()
+        let favorites = app.descendants(matching: .any)["home-channels"].firstMatch
+        XCTAssertTrue(favorites.waitForExistence(timeout: 5))
         app.selectMainTab("My Stuff")
         let channel = app.buttons["my-stuff-channel-sample.0"].firstMatch
         XCTAssertTrue(channel.waitForExistence(timeout: 10))
@@ -54,7 +55,10 @@ import UIKit
         app.revealSwipeAction("Remove Favorite", on: channel)
         XCTAssertTrue(channel.waitForNonExistence(timeout: 5))
         app.selectMainTab("Home")
-        XCTAssertFalse(app.buttons["home-channel-sample.0"].exists)
+        // Removing the only favorite hides Your Channels. The channel itself
+        // is still part of the lineup and can appear in On Now.
+        XCTAssertTrue(favorites.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(app.descendants(matching: .any)["home-on-now"].firstMatch.waitForExistence(timeout: 5))
     }
 
     private func capture(_ name: String) {
@@ -62,3 +66,4 @@ import UIKit
         attachment.name = name; attachment.lifetime = .keepAlways; add(attachment)
     }
 }
+#endif

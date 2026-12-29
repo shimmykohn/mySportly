@@ -43,6 +43,7 @@ struct MyStuffView: View {
                         Button { store.play(channel, source: "channel.\(channel.id)") } label: { ChannelRow(channel: channel).contentShape(.rect) }
                             .buttonStyle(.plain)
                             .playerSource("channel.\(channel.id)")
+                            .contextMenu { ChannelActions(channel: channel) }
                             .swipeActions { Button("Remove Favorite", role: .destructive) { store.toggle(channel, "favorite") } }
                             .accessibilityIdentifier("my-stuff-channel-\(channel.id)")
                     }
@@ -51,11 +52,11 @@ struct MyStuffView: View {
         }
         .navigationTitle("My Stuff")
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItem(placement: .primaryAction) {
                 Button("Follow Teams and Leagues", systemImage: "plus") { picking = true }.accessibilityIdentifier("my-stuff-add")
             }
         }
-        .sheet(isPresented: $picking) { NavigationStack { FollowPicker() } }
+        .sheet(isPresented: $picking) { NavigationStack { FollowPicker() }.catalogSheet() }
     }
 }
 
@@ -85,18 +86,15 @@ struct FollowButton: View {
     var body: some View {
         let following = store.isFollowing(item)
         let title = item.kind == .team ? (following ? "Following" : "Follow") : (following ? "Added" : "Add to My Sports")
-        Button(title, systemImage: following ? "checkmark" : "plus") {
+        let button = Button(title, systemImage: following ? "checkmark" : "plus") {
             following ? store.unfollow(item) : store.follow(item)
         }
-        .labelStyle(compact ? AnyLabelStyle(.iconOnly) : AnyLabelStyle(.titleAndIcon))
-        .accessibilityLabel(following ? "\(title) \(item.name)" : "\(title) \(item.name)")
+        .accessibilityLabel("\(title) \(item.name)")
         .accessibilityIdentifier("follow-\(item.name)")
+        if compact {
+            button.labelStyle(.iconOnly)
+        } else {
+            button.labelStyle(.titleAndIcon)
+        }
     }
-}
-
-/// Erases the label style so one button can switch between styles.
-struct AnyLabelStyle: LabelStyle {
-    private let make: (Configuration) -> AnyView
-    init<S: LabelStyle>(_ style: S) { make = { AnyView(style.makeBody(configuration: $0)) } }
-    func makeBody(configuration: Configuration) -> some View { make(configuration) }
 }

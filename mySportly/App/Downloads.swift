@@ -42,7 +42,9 @@ struct DownloadRecord: Codable, Identifiable, Hashable {
 
     private init() {
         let configuration = URLSessionConfiguration.background(withIdentifier: Self.sessionID)
+        #if os(iOS)
         configuration.sessionSendsLaunchEvents = true
+        #endif
         configuration.isDiscretionary = false
         configuration.allowsConstrainedNetworkAccess = false
         configuration.httpMaximumConnectionsPerHost = 1
@@ -195,7 +197,7 @@ private final class DownloadDelegate: NSObject, URLSessionDownloadDelegate {
             let size = Int64((try? destination.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
             Task { @MainActor in Downloads.shared.finished(task.id, size: size) }
         } catch {
-            Task { @MainActor in Downloads.shared.failed(task.id, problem: "The download couldn’t be saved. Check the free space on this iPhone.") }
+            Task { @MainActor in Downloads.shared.failed(task.id, problem: "The download couldn’t be saved. Check the free space on this device.") }
         }
     }
 
@@ -210,7 +212,7 @@ private final class DownloadDelegate: NSObject, URLSessionDownloadDelegate {
         let code = (error as NSError).code
         if code == NSURLErrorCancelled { return }
         let problem = code == NSURLErrorCannotWriteToFile || code == NSURLErrorCannotCreateFile
-            ? "There isn’t enough free space on this iPhone."
+            ? "There isn’t enough free space on this device."
             : "The download stopped. Check your connection and try again."
         Task { @MainActor in Downloads.shared.failed(parsed.id, problem: problem) }
     }

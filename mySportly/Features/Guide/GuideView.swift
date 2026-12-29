@@ -2,12 +2,18 @@ import SwiftUI
 
 struct GuideView: View {
     @Environment(AppStore.self) private var store
+    #if os(macOS)
+    @AppStorage("guideTimeline") private var timeline = true
+    private let supportsTimeline = true
+    #else
     @Environment(\.horizontalSizeClass) private var sizeClass
+    @State private var timeline = false
+    private var supportsTimeline: Bool { sizeClass == .regular }
+    #endif
     @Environment(\.dynamicTypeSize) private var typeSize
     @State private var chosenDate = Date.now
     @State private var followsNow = true
     @State private var filter = "For You"
-    @State private var timeline = false
     @State private var query = ""
     @State private var visibleChannelCount = 100
     @State private var browser = ChannelBrowser()
@@ -29,16 +35,27 @@ struct GuideView: View {
         let matchingChannels = browser.channels
         let visibleChannels = Array(matchingChannels.prefix(visibleChannelCount))
         Group {
-            if timeline && sizeClass == .regular && !typeSize.isAccessibilitySize {
+            if timeline && supportsTimeline && !typeSize.isAccessibilitySize && !visibleChannels.isEmpty {
+                #if os(macOS)
+                VStack(spacing: 0) {
+                    guideSummary.padding()
+                    MacGuideTimeline(channels: visibleChannels, date: date) {
+                        moreChannels(total: matchingChannels.count)
+                    }
+                }
+                #else
                 ScrollView {
                     guideSummary.padding()
                     GuideTimeline(channels: visibleChannels, date: date)
                     moreChannels(total: matchingChannels.count).padding()
                 }
+                #endif
             } else {
                 List {
                     if browser.loading || store.preparingCatalog { ProgressView("Preparing guide…") }
+                    #if os(iOS)
                     if store.demo { Label("Sample guide", systemImage: "info.circle").font(.caption).foregroundStyle(.secondary) }
+                    #endif
                     if !store.preparingCatalog && !store.loading && store.channels.isEmpty {
                         ContentUnavailableView("Connect a Source", systemImage: "list.bullet.rectangle", description: Text("Your provider’s guide appears here after import."))
                     } else if !browser.loading && !store.preparingCatalog && matchingChannels.isEmpty {
@@ -71,9 +88,21 @@ struct GuideView: View {
             }
         }
         .navigationTitle("Guide")
-        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search channels")
+        .searchable(text: $query, placement: .catalogSearch, prompt: "Search channels")
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
+            #if os(macOS)
+            ToolbarItem {
+                Picker("Guide Layout", selection: $timeline) {
+                    Label("List", systemImage: "list.bullet").tag(false)
+                    Label("Timeline", systemImage: "rectangle.split.3x3").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .labelStyle(.iconOnly)
+                .help("Switch between list and timeline")
+                .accessibilityIdentifier("guide-layout")
+            }
+            #endif
+            ToolbarItem(placement: .primaryAction) {
                 Menu {
                     Button("Now") { followsNow = true; store.clock = .now }
                     Button("Tonight") {
@@ -84,7 +113,7 @@ struct GuideView: View {
                 } label: { Label(followsNow ? "Now" : date.formatted(date: .omitted, time: .shortened), systemImage: "calendar") }
                 .accessibilityLabel("Guide Time")
             }
-            ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItem(placement: .primaryAction) {
                 Button("Guide Filters", systemImage: filter == "For You" ? "line.3.horizontal.decrease" : "line.3.horizontal.decrease.circle.fill") { sheet = .filters }
             }
         }
@@ -97,20 +126,24 @@ struct GuideView: View {
                             Picker("Filter", selection: $filter) { ForEach(["For You", "All", "Favorites", "Sports", "Languages"], id: \.self) { Text($0) } }
                             Toggle("Only Channels with Listings", isOn: Binding(get: { withListingsOnly }, set: { store.set("preferences.guideWithListings", $0) }))
                         }
-                        if sizeClass == .regular { Section("Layout") { Toggle("Timeline", isOn: $timeline) } }
+                        #if os(iOS)
+                        if supportsTimeline { Section("Layout") { Toggle("Timeline", isOn: $timeline) } }
+                        #endif
                     } else {
                         DatePicker("Guide Time", selection: Binding(get: { date }, set: { chosenDate = $0; followsNow = false }), displayedComponents: [.date, .hourAndMinute])
                         Button("Return to Now") { followsNow = true; store.clock = .now; sheet = nil }
                     }
                 }
                 .navigationTitle(selection == .filters ? "Guide Filters" : "Guide Time")
-                .navigationBarTitleDisplayMode(.inline)
+                .toolbarTitleDisplayMode(.inline)
                 .toolbar {
-                    ToolbarItem(placement: .topBarTrailing) {
+                    ToolbarItem(placement: .primaryAction) {
                         Button("Close", systemImage: "xmark") { sheet = nil }.labelStyle(.iconOnly).tint(.primary).accessibilityIdentifier("close-guide-options")
                     }
                 }
-            }.presentationDetents([.large])
+            }
+            .catalogSheet(width: 460, height: selection == .filters ? 320 : 200)
+            .presentationDetents([.large])
         }
         .onChange(of: query) { _, _ in visibleChannelCount = 100 }
         .onChange(of: filter) { _, _ in visibleChannelCount = 100 }
@@ -138,6 +171,9 @@ struct GuideView: View {
     private var guideSummary: some View {
         HStack {
             Text(followsNow ? "Now & Next" : date.formatted(date: .abbreviated, time: .shortened))
+            #if os(macOS)
+            if store.demo { Label("Sample guide", systemImage: "info.circle").font(.caption) }
+            #endif
             Spacer()
             Text("\(browser.channels.count) Channels").accessibilityIdentifier("guide-channel-count").accessibilityValue(String(browser.channels.count))
         }.font(.subheadline).foregroundStyle(.secondary)
@@ -203,7 +239,7 @@ struct ChannelScheduleView: View {
                 if programs.isEmpty { Text("No guide listings for this time.").foregroundStyle(.secondary) }
             }
             Section { NavigationLink("Guide Mapping") { GuideMappingView(channel: channel) } }
-        }.navigationTitle(store.name(channel)).navigationBarTitleDisplayMode(.inline)
+        }.navigationTitle(store.name(channel)).toolbarTitleDisplayMode(.inline)
     }
 }
 
@@ -286,7 +322,7 @@ struct GuideMappingView: View {
                     Label("Matched on This Device", systemImage: "link")
                     Text(match.reason + ". No AI was used.").font(.footnote).foregroundStyle(.secondary)
                 } else { Text("Using the provider’s guide ID").foregroundStyle(.secondary) }
-                TextField("Guide Channel ID", text: $guideID).textInputAutocapitalization(.never).autocorrectionDisabled()
+                TextField("Guide Channel ID", text: $guideID).verbatimInput()
                 TextField("Find a guide channel", text: $search)
                 ForEach(store.guideIDs(for: channel.sourceID).filter { search.isEmpty || $0.localizedCaseInsensitiveContains(search) }.prefix(100), id: \.self) { id in
                     Button { guideID = id } label: { HStack { Text(id); Spacer(); if id == guideID { Image(systemName: "checkmark") } } }
@@ -323,6 +359,6 @@ struct ProgramDetailView: View {
             }
             if !program.summary.isEmpty { Section { Text(program.summary).textSelection(.enabled) } }
         }
-        .navigationTitle("Program").navigationBarTitleDisplayMode(.inline)
+        .navigationTitle("Program").toolbarTitleDisplayMode(.inline)
     }
 }

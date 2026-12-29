@@ -1,3 +1,4 @@
+#if os(iOS)
 import XCTest
 import UIKit
 
@@ -13,7 +14,7 @@ import UIKit
         app.launchArguments = ["--demo", "--demo-home-follows"]
         app.launch()
         app.waitForSavedCatalog()
-        app.tabBars.buttons["Watch"].tap()
+        app.selectMainTab("Watch")
         let movie = app.buttons["movie-sample.movie.1"].firstMatch
         XCTAssertTrue(movie.waitForExistence(timeout: 10))
         movie.tap()
@@ -26,12 +27,17 @@ import UIKit
         // Past the 30-second resume threshold, then minimize.
         _ = XCTWaiter.wait(for: [XCTestExpectation(description: "play")], timeout: 50)
         app.buttons["close-player"].tap()
-        app.tabBars.buttons["Home"].tap()
+        app.selectMainTab("Home")
         let resume = app.buttons["home-resume"].firstMatch
         XCTAssertTrue(resume.waitForExistence(timeout: 10), "Home shows the movie in progress")
 
-        app.tabBars.buttons["Watch"].tap()
-        app.buttons["TV Shows"].tap()
+        app.selectMainTab("Watch")
+        // The native tab keeps the movie's navigation stack on return.
+        let back = app.navigationBars.buttons["BackButton"].firstMatch
+        if back.waitForExistence(timeout: 2) { back.tap() }
+        let shows = app.buttons["TV Shows"].firstMatch
+        XCTAssertTrue(shows.waitForExistence(timeout: 5))
+        shows.tap()
         let show = app.buttons["show-sample.series.1"].firstMatch
         XCTAssertTrue(show.waitForExistence(timeout: 5))
         show.tap()
@@ -44,15 +50,19 @@ import UIKit
         app.launchArguments = ["--demo"]
         app.launch()
         app.waitForSavedCatalog()
-        app.tabBars.buttons["Search"].tap()
+        app.selectMainTab("Search")
         let tile = app.buttons["browse-watch"].firstMatch
         XCTAssertTrue(tile.waitForExistence(timeout: 5))
         let field = app.searchFields.firstMatch
         field.tap(); field.typeText("Comeback")
         XCTAssertTrue(app.descendants(matching: .any)["search-movies"].firstMatch.waitForExistence(timeout: 10))
         field.buttons["Clear text"].firstMatch.tap()
-        app.buttons["Cancel"].firstMatch.tap()
+        let dismissSearch = app.navigationBars.buttons.matching(NSPredicate(format: "label IN %@", ["Close", "Cancel"])).firstMatch
+        // iPad can show the browse tiles beside an active toolbar search.
+        if dismissSearch.waitForExistence(timeout: 1) { dismissSearch.tap() }
+        XCTAssertTrue(tile.waitForExistence(timeout: 5))
         tile.tap()
         XCTAssertTrue(app.descendants(matching: .any)["watch-root"].firstMatch.waitForExistence(timeout: 5))
     }
 }
+#endif

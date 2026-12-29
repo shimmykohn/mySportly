@@ -2,8 +2,13 @@ import SwiftUI
 
 struct SearchScreen: View {
     @Environment(AppStore.self) private var store
-    @State private var query = ""
     @State private var searchPresented = false
+    #if os(macOS)
+    @Binding var query: String
+    @FocusState private var searchFocused: Bool
+    #else
+    @State private var query = ""
+    #endif
     @State private var groups = SearchGroups()
     @State private var searched = ""
     @State private var limit = 50
@@ -97,7 +102,11 @@ struct SearchScreen: View {
             case .league(let league): LeaguePage(league: league)
             }
         }
-        .searchable(text: $query, isPresented: $searchPresented, placement: .navigationBarDrawer(displayMode: .always), prompt: "Teams, channels and shows")
+        .searchable(text: $query, isPresented: $searchPresented, placement: .catalogSearch, prompt: "Teams, channels and shows")
+        #if os(macOS)
+        .searchFocused($searchFocused)
+        .onAppear { searchFocused = true }
+        #endif
         .onChange(of: query) { _, _ in search() }
         .onSubmit(of: .search) { store.addRecentSearch(text); search(askAI: true) }
         .onChange(of: store.queryRevision) { _, _ in if !text.isEmpty { search() } }

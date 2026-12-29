@@ -127,7 +127,7 @@ extension AppStore {
         }
         guard sources.contains(where: { $0.id == item.sourceID }), let secrets = try? KeychainStore.credentials(item.sourceID),
               let url = try? provider.vodURL(kind: item.kind, providerID: item.providerID, container: item.container, secrets: secrets) else {
-            inform("Download unavailable", "This title’s source isn’t available on this iPhone."); return
+            inform("Download unavailable", "This title’s source isn’t available on this device."); return
         }
         Downloads.shared.start(item, url: url)
     }

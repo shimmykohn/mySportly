@@ -1,6 +1,22 @@
+#if os(iOS)
 import XCTest
+import UIKit
 
 extension XCUIApplication {
+    /// The iPad software keyboard moves a centered picker sheet as it opens.
+    /// Submit the search before tapping a row so its frame has settled.
+    @MainActor func searchPicker(_ query: String, file: StaticString = #filePath, line: UInt = #line) {
+        let field = searchFields.firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 5), file: file, line: line)
+        field.tap()
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            field.typeText(query + "\n")
+            XCTAssertTrue(keyboards.firstMatch.waitForNonExistence(timeout: 5), file: file, line: line)
+        } else {
+            field.typeText(query)
+        }
+    }
+
     @MainActor func waitForSavedCatalog(timeout: TimeInterval = 90, file: StaticString = #filePath, line: UInt = #line) {
         let ready = descendants(matching: .any).matching(NSPredicate(format: "identifier == 'home-root' AND value CONTAINS 'ready=1'")).firstMatch
         XCTAssertTrue(ready.waitForExistence(timeout: timeout), "Home never reported a prepared catalog", file: file, line: line)
@@ -55,3 +71,4 @@ extension XCUIApplication {
         XCTFail("Swipe action \(title) never appeared", file: file, line: line)
     }
 }
+#endif

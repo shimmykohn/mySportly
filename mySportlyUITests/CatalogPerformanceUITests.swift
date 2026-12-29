@@ -1,3 +1,4 @@
+#if os(iOS)
 import XCTest
 import UIKit
 
@@ -7,9 +8,10 @@ import UIKit
     override func setUpWithError() throws {
         #if targetEnvironment(simulator)
         throw XCTSkip("Catalog timings are judged on a physical device with a real catalog.")
-        #endif
+        #else
         continueAfterFailure = false
         XCUIDevice.shared.orientation = UIDevice.current.userInterfaceIdiom == .pad ? .landscapeLeft : .portrait
+        #endif
     }
     func testSavedCatalogNavigationAcrossTheApp() throws {
         let app = try openSavedCatalog()
@@ -108,3 +110,4 @@ import UIKit
         print("[CatalogPerformance] latest_query_empty_state_verified=true")
     }
 }
+#endif

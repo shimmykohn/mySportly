@@ -25,9 +25,14 @@ import Testing
         #expect(store.searchRequest == "News & Sports / today")
         #expect(store.aiJobsTask == nil)
         store.route(URL(string: "mysportly://guide")!)
+        #if os(macOS)
+        #expect(store.selectedTab == .guide && store.homeDestination == nil)
+        #else
         #expect(store.selectedTab == .home && store.homeDestination == .guide)
+        #endif
+        let previousTab = store.selectedTab
         store.route(AppRouteInbox.url("library", name: "id", value: "removed"))
-        #expect(store.selectedTab == .home, "Removed routes are ignored")
+        #expect(store.selectedTab == previousTab, "Removed routes are ignored")
         #expect(store.notice == nil)
     }
 }

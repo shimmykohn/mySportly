@@ -266,7 +266,7 @@ import SwiftUI
             let token = self?.sessionID
             Task { @MainActor [weak self] in
                 guard let self, self.usesEngine, self.sessionID == token, route == .software else { return }
-                self.fail("This title’s video is in a format iPhone can’t decode in this app.")
+                self.fail("This app can’t decode the video format of this title.")
             }
         }.store(in: &engineSinks)
         engine.pictureInPictureActive = inPictureInPicture
@@ -280,8 +280,8 @@ import SwiftUI
         case .sourceRefused?, .sourceRateLimited?: PlaybackFailure(httpStatus: info?.underlyingCode).message
         case .sourceOpenFailed?, .vodSourceFailed?, .reloadFailed?, .sourceFabricatesRanges?, .sourceCertificateRejected?:
             "This title couldn’t be read from your provider. It may not be sending it right now; try again later."
-        case .storageExhausted?: "There isn’t enough free space on this iPhone to play this title."
-        default: "This title’s video or audio is in a format iPhone can’t play in this app."
+        case .storageExhausted?: "There isn’t enough free space on this device to play this title."
+        default: "This app can’t play the video or audio format of this title."
         }
         fail(message)
     }
@@ -393,7 +393,7 @@ import SwiftUI
                 // A declared resolution alone does not prove AVKit drew a frame.
                 // Only expect a local picture while a player is actually visible.
                 if !watchingScreen && item.presentationSize.width > 0 { videoTask = nil; return }
-                guard UIApplication.shared.applicationState == .active else { audibleSeconds = 0; continue }
+                guard AppActivity.canRun else { audibleSeconds = 0; continue }
                 if player.timeControlStatus == .playing { audibleSeconds += 1 }
                 guard audibleSeconds >= 8 else { continue }
                 videoTask = nil
@@ -496,7 +496,9 @@ import SwiftUI
         if watchingScreen { timing?.mark(.playerShown, at: selection) }
         if let url = currentURL { start(url) } else { resolveAndStart() }
     }
-    func toggle() { isPlaying ? pause() : resume() }
+    /// Pause also cancels autoplay while an item is preparing or buffering.
+    var canPause: Bool { wantsPlayback && !reachedEnd && errorMessage == nil }
+    func toggle() { canPause ? pause() : resume() }
     func pause() {
         reportProgress()
         wantsPlayback = false
@@ -585,6 +587,7 @@ import SwiftUI
 actor PlaybackAudioSession {
     static let shared = PlaybackAudioSession()
     func activate() throws {
+        #if os(iOS)
         let session = AVAudioSession.sharedInstance()
         // Playback already supports AirPlay. Explicit allowAirPlay is only valid
         // for the play-and-record category and causes an invalid-parameter error here.
@@ -592,9 +595,11 @@ actor PlaybackAudioSession {
             try session.setCategory(.playback, mode: .moviePlayback)
         }
         try session.setActive(true)
+        #endif
     }
 }
 
+#if os(iOS)
 struct NativePlayerView: UIViewControllerRepresentable {
     let player: AVPlayer
     var controls = true
@@ -716,3 +721,4 @@ struct VideoLayerView: UIViewRepresentable {
         var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
     }
 }
+#endif

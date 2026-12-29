@@ -22,8 +22,16 @@ struct BrowseTiles: View {
         ("Baseball", "baseball.fill"), ("Hockey", "hockey.puck.fill"),
     ]
 
+    private var columns: [GridItem] {
+        #if os(macOS)
+        [GridItem(.adaptive(minimum: 170), spacing: 12)]
+        #else
+        [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)]
+        #endif
+    }
+
     var body: some View {
-        LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
+        LazyVGrid(columns: columns, spacing: 10) {
             Button { store.selectedTab = .watch } label: {
                 Tile(title: "Movies & TV") { Image(systemName: "play.rectangle.on.rectangle.fill").foregroundStyle(.indigo) }
             }

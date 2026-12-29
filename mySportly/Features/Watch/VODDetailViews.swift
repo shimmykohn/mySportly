@@ -50,8 +50,10 @@ struct MovieDetailView: View {
                 }
             }
         }
+        #if os(iOS)
         .ignoresSafeArea(edges: .top)
         .toolbarBackgroundVisibility(.hidden, for: .navigationBar)
+        #endif
         .navigationDestination(item: $openMovie) { MovieDetailView(movie: $0) }
         .task(id: store.tmdbEnabled) { await load() }
     }
@@ -143,8 +145,10 @@ struct SeriesDetailView: View {
                 }
             }
         }
+        #if os(iOS)
         .ignoresSafeArea(edges: .top)
         .toolbarBackgroundVisibility(.hidden, for: .navigationBar)
+        #endif
         .task(id: "\(store.tmdbEnabled)|\(versionID ?? "")") {
             // Another language's copy has its own seasons and episodes.
             let show = ([self.show] + store.vod.versions(of: self.show)).first { $0.id == versionID } ?? self.show
@@ -229,7 +233,11 @@ private struct VODHero: View {
 
     var body: some View {
         Color.clear
+            #if os(macOS)
+            .containerRelativeFrame(.vertical) { height, _ in min(390, max(240, height * 0.45)) }
+            #else
             .frame(height: 480)
+            #endif
             .overlay { BackdropCarousel(urls: tmdb?.backdropURLs ?? [], fallback: backdrop ?? artwork, rotating: onScreen) }
             .clipped()
             .backgroundExtensionEffect()

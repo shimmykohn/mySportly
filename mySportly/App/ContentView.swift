@@ -6,20 +6,32 @@ struct ContentView: View {
     @Namespace private var playerNamespace
     var body: some View {
         @Bindable var store = store
-        TabView(selection: $store.selectedTab) {
-            Tab("Home", systemImage: "house", value: AppTab.home) { NavigationStack { HomeView().toolbarTitleDisplayMode(.inline) } }
-            Tab("My Stuff", systemImage: "square.stack", value: AppTab.myStuff) { NavigationStack { MyStuffView().toolbarTitleDisplayMode(.inline) } }
-            Tab("Watch", systemImage: "play.rectangle.on.rectangle", value: AppTab.watch) { NavigationStack { WatchView().toolbarTitleDisplayMode(.inline) } }
-            Tab("Search", systemImage: "magnifyingglass", value: AppTab.search) { NavigationStack { SearchScreen().toolbarTitleDisplayMode(.inline) } }
+        Group {
+            #if os(macOS)
+            MacWorkspace()
+            #else
+            TabView(selection: $store.selectedTab) {
+                Tab("Home", systemImage: "house", value: AppTab.home) { NavigationStack { HomeView().toolbarTitleDisplayMode(.inline) } }
+                Tab("My Stuff", systemImage: "square.stack", value: AppTab.myStuff) { NavigationStack { MyStuffView().toolbarTitleDisplayMode(.inline) } }
+                Tab("Watch", systemImage: "play.rectangle.on.rectangle", value: AppTab.watch) { NavigationStack { WatchView().toolbarTitleDisplayMode(.inline) } }
+                Tab("Search", systemImage: "magnifyingglass", value: AppTab.search) { NavigationStack { SearchScreen().toolbarTitleDisplayMode(.inline) } }
+            }
+            .tabViewStyle(.sidebarAdaptable)
+            .scrollEdgeEffectStyle(.soft, for: .top)
+            .tabViewBottomAccessory(isEnabled: store.playback.channel != nil) { CompactPlayer() }
+            .environment(\.playerNamespace, playerNamespace)
+            .sheet(isPresented: $store.showSettings) { NavigationStack { SettingsView().toolbarTitleDisplayMode(.inline).toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { store.showSettings = false } } } }.scrollEdgeEffectStyle(.soft, for: .top) }
+            .fullScreenCover(isPresented: $store.showPlayer) {
+                PlayerScreen().navigationTransition(.zoom(sourceID: store.playerSourceID ?? "player.accessory", in: playerNamespace))
+            }
+            #endif
         }
-        .tabViewStyle(.sidebarAdaptable)
-        .scrollEdgeEffectStyle(.soft, for: .top)
-        .tabViewBottomAccessory(isEnabled: store.playback.channel != nil) { CompactPlayer() }
-        .environment(\.playerNamespace, playerNamespace)
-        .sheet(isPresented: $store.showSetup) { SetupView().scrollEdgeEffectStyle(.soft, for: .top).interactiveDismissDisabled(store.sources.isEmpty && !store.demo) }
-        .sheet(isPresented: $store.showSettings) { NavigationStack { SettingsView().toolbarTitleDisplayMode(.inline).toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { store.showSettings = false } } } }.scrollEdgeEffectStyle(.soft, for: .top) }
-        .fullScreenCover(isPresented: $store.showPlayer) {
-            PlayerScreen().navigationTransition(.zoom(sourceID: store.playerSourceID ?? "player.accessory", in: playerNamespace))
+        .sheet(isPresented: $store.showSetup) {
+            SetupView().scrollEdgeEffectStyle(.soft, for: .top)
+                .catalogSheet(width: 580, height: 560)
+                #if os(iOS)
+                .interactiveDismissDisabled(store.sources.isEmpty && !store.demo)
+                #endif
         }
         .alert(store.notice?.title ?? "mySportly", isPresented: Binding(get: { store.notice != nil }, set: { if !$0 { store.notice = nil } }), presenting: store.notice) { notice in
             if let player = notice.suggestedPlayer {

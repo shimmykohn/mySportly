@@ -148,11 +148,11 @@ struct DownloadsSettingsView: View {
                 LabeledContent("Space Used", value: used.formatted(.byteCount(style: .file)))
                     .accessibilityIdentifier("downloads-space")
             } footer: {
-                Text("Downloads stay on this iPhone, aren’t backed up and play without a connection. One downloads at a time, since your provider counts it as a connection.")
+                Text("Downloads stay on this device, aren’t backed up and play without a connection. One downloads at a time, since your provider counts it as a connection.")
             }
             if records.isEmpty {
                 ContentUnavailableView("No Downloads", systemImage: "arrow.down.circle",
-                                       description: Text("Download a movie or episode from its page or its long-press menu."))
+                                       description: Text("Download a movie or episode from its page or its context menu."))
             } else {
                 Section {
                     ForEach(records) { record in
@@ -186,7 +186,7 @@ struct DownloadsSettingsView: View {
                 }
             }
         } message: {
-            Text("This deletes \(used.formatted(.byteCount(style: .file))) of movies and episodes from this iPhone. You can download them again.")
+            Text("This deletes \(used.formatted(.byteCount(style: .file))) of movies and episodes from this device. You can download them again.")
         }
     }
 

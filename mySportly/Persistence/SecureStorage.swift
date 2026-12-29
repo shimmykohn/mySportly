@@ -12,9 +12,24 @@ struct SourceSecrets: Codable, Sendable {
 }
 
 enum KeychainStore {
+    private static func itemQuery(_ account: String, sync: Bool) -> [String: Any] {
+        var query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "app.iska.mysportly",
+            kSecAttrAccount as String: account,
+            kSecAttrSynchronizable as String: sync
+        ]
+        #if os(macOS)
+        // Use the same access-group and accessibility semantics as iOS for
+        // local items as well as iCloud Keychain items.
+        query[kSecUseDataProtectionKeychain as String] = true
+        #endif
+        return query
+    }
+
     /// `thisDeviceOnly` also keeps the item out of backups restored to another device.
     static func write(_ data: Data, account: String, sync: Bool = false, thisDeviceOnly: Bool = false) throws {
-        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "app.iska.mysportly", kSecAttrAccount as String: account, kSecAttrSynchronizable as String: sync]
+        let query = itemQuery(account, sync: sync)
         let accessible = thisDeviceOnly ? kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly : kSecAttrAccessibleAfterFirstUnlock
         let attributes: [String: Any] = [kSecValueData as String: data, kSecAttrAccessible as String: accessible]
         let result = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
@@ -24,7 +39,9 @@ enum KeychainStore {
         } else if result != errSecSuccess { throw SecureFailure.write }
     }
     static func read(_ account: String, sync: Bool = false) throws -> Data? {
-        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "app.iska.mysportly", kSecAttrAccount as String: account, kSecAttrSynchronizable as String: sync, kSecReturnData as String: true, kSecMatchLimit as String: kSecMatchLimitOne]
+        var query = itemQuery(account, sync: sync)
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
         if status == errSecItemNotFound { return nil }
@@ -32,7 +49,7 @@ enum KeychainStore {
         return result as? Data
     }
     static func remove(_ account: String, sync: Bool = false) throws {
-        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "app.iska.mysportly", kSecAttrAccount as String: account, kSecAttrSynchronizable as String: sync]
+        let query = itemQuery(account, sync: sync)
         let status = SecItemDelete(query as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else { throw SecureFailure.write }
     }

@@ -1,3 +1,4 @@
+#if os(iOS)
 import XCTest
 import UIKit
 
@@ -29,3 +30,4 @@ import UIKit
         XCTAssertTrue(app.buttons["Remove Key"].waitForNonExistence(timeout: 5))
     }
 }
+#endif

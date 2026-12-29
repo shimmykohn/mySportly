@@ -69,7 +69,11 @@ struct HomeGameCard: View {
         .padding(14)
         .frame(width: 230, alignment: .leading)
         .background(.fill.tertiary, in: .rect(cornerRadius: 18))
+        #if os(macOS)
+        .contentShape(.rect(cornerRadius: 18))
+        #else
         .contentShape([.interaction, .contextMenuPreview], .rect(cornerRadius: 18))
+        #endif
         .accessibilityElement(children: .combine)
     }
 }

@@ -1,7 +1,11 @@
 import Foundation
 import FoundationModels
 import PDFKit
+#if os(macOS)
+import AppKit
+#else
 import UIKit
+#endif
 import UniformTypeIdentifiers
 import Vision
 
@@ -100,7 +104,12 @@ enum ProviderFileText {
         for index in 0..<min(document.pageCount, 3) {
             guard let page = document.page(at: index) else { continue }
             let bounds = page.bounds(for: .mediaBox), scale = min(3, 2_000 / max(bounds.width, bounds.height, 1))
-            guard let image = page.thumbnail(of: CGSize(width: bounds.width * scale, height: bounds.height * scale), for: .mediaBox).cgImage else { continue }
+            let thumbnail = page.thumbnail(of: CGSize(width: bounds.width * scale, height: bounds.height * scale), for: .mediaBox)
+            #if os(macOS)
+            guard let image = thumbnail.cgImage(forProposedRect: nil, context: nil, hints: nil) else { continue }
+            #else
+            guard let image = thumbnail.cgImage else { continue }
+            #endif
             lines.append(recognizedText(try await RecognizeTextRequest.forDetails.perform(on: image)))
         }
         return lines.joined(separator: "\n")
@@ -209,13 +218,5 @@ struct ProviderDetailsAnswer {
         func value(_ text: String) -> String? { text.isEmpty ? nil : text }
         return ProviderDetails(name: value(provider), server: value(server), username: value(username), password: value(password),
                                playlistURL: value(playlist), guideURL: value(guide), connections: connections > 0 ? connections : nil)
-    }
-}
-
-/// Waits for the app to be on screen again.
-enum AppActivity {
-    @MainActor static func waitUntilActive() async {
-        guard UIApplication.shared.applicationState != .active else { return }
-        for await _ in NotificationCenter.default.notifications(named: UIApplication.didBecomeActiveNotification) { return }
     }
 }

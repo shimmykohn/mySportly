@@ -84,7 +84,7 @@ struct SportsGameView: View {
                 streamSection("Outside Your Lineup", feeds: Array(others), game: game, labels: labels, available: available)
             } else { ContentUnavailableView("Game Unavailable", systemImage: "calendar", description: Text("This game is no longer in the saved schedule.")) }
         }
-        .navigationTitle("Game").navigationBarTitleDisplayMode(.inline)
+        .navigationTitle("Game").toolbarTitleDisplayMode(.inline)
     }
     @ViewBuilder private func streamSection(_ title: String, feeds: [Channel], game: SportsGame,
                                             labels: [String: String], available: Set<String>) -> some View {

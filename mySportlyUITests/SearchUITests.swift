@@ -1,3 +1,4 @@
+#if os(iOS)
 import XCTest
 import UIKit
 
@@ -48,3 +49,4 @@ import UIKit
 private extension String {
     func repeated(_ count: Int) -> String { String(repeating: self, count: count) }
 }
+#endif

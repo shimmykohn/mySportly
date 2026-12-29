@@ -1,10 +1,15 @@
 import Foundation
 import Observation
 import SwiftUI
-import UIKit
 import os
 
-enum AppTab: String, CaseIterable, Codable, Hashable { case home = "Home", myStuff = "My Stuff", watch = "Watch", search = "Search" }
+enum AppTab: String, CaseIterable, Codable, Hashable {
+    case home = "Home", myStuff = "My Stuff", watch = "Watch"
+    #if os(macOS)
+    case guide = "Guide"
+    #endif
+    case search = "Search"
+}
 /// A page pushed on Home's stack: the Guide, or one a context menu opens.
 enum HomeDestination: Hashable {
     case guide
@@ -129,9 +134,8 @@ struct AppNotice: Identifiable {
     /// Keeps imports, AI runs and movie loads going for a little while after
     /// the user leaves the app; see `BackgroundTime`.
     let backgroundTime = BackgroundTime()
-    /// Imports keep a `PendingImport` so they start again after a pause or a
-    /// relaunch. Off for in-memory stores (tests and the demo profile).
-    private let resumesImports: Bool
+    /// In-memory tests and demos must not overwrite pending imports or launch caches.
+    private let usesPersistentStorage: Bool
     /// iOS ended the running import's background time.
     @ObservationIgnored private var importPaused = false
     /// The app left the screen while the running import was working.
@@ -175,19 +179,30 @@ struct AppNotice: Identifiable {
     private(set) var refreshBatchRunning = false
     private(set) var refreshMessage: String?
     var searchRequest: String?
+    #if os(macOS)
+    private(set) var navigationRevision = 0
+
+    /// An explicit Go command or deep link should return to the section root,
+    /// even when the user has a movie or program detail open in that section.
+    func openSection(_ tab: AppTab) {
+        if selectedTab == tab { navigationRevision += 1 }
+        if tab == .home { homeDestination = nil }
+        selectedTab = tab
+    }
+    #endif
     var homeDestination: HomeDestination?
     var demo = false
     private var attemptedRestores = Set<UUID>()
+    private(set) var waitingForKeychain = Set<UUID>()
 
     init(inMemory: Bool = false, registerBackground: Bool = false) {
         let created = ContinuousClock.now, createdWall = Date()
         personal = PersonalStore(inMemory: inMemory)
-        resumesImports = !inMemory
+        usesPersistentStorage = !inMemory
         let processStart = LaunchTimeline.processStartDate().map { LaunchTimeline.instant(for: $0, now: created, wallNow: createdWall) } ?? created
         launchTimeline.mark(.processStart, at: processStart)
         launchTimeline.mark(.storeCreated, at: created)
-        playback.quality = StreamQuality(rawValue: personal.value("preferences.streamQuality", default: "Auto")) ?? .automatic
-        secondPlayback.quality = playback.quality
+        applyPlaybackPreferences()
         playback.onStarted = { [weak self] channel in self?.playbackStarted(channel) }
         playback.onVideoStarted = { [weak self] channel in
             guard let self, self.rememberGameFeed, let gameID = self.activeSportsGameID else { return }
@@ -300,10 +315,26 @@ struct AppNotice: Identifiable {
     var usesHistory: Bool { personal.value("preferences.history", default: true) }
     var canUndo: Bool { personal.has("organizer.undo") }
 
+    static var useDemoProfile: Bool {
+        #if os(macOS) && DEBUG
+        // A hosted test must not restore live source credentials or begin
+        // syncing a real profile just because Xcode started the application.
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil { return true }
+        #endif
+        return ProcessInfo.processInfo.arguments.contains("--demo")
+    }
+
     func load() async {
         guard !loaded else { return }; loaded = true
         launchTimeline.mark(.loadStarted)
-        if ProcessInfo.processInfo.arguments.contains("--demo") { await loadDemo(); loading = false; catalogReady = true; routingReady = true; AppRouteInbox.consume(using: self); return }
+        if Self.useDemoProfile {
+            await loadDemo()
+            loading = false; catalogReady = true; routingReady = true
+            launchTimeline.mark(.firstInteractive)
+            launchTimeline.mark(.catalogPrepared)
+            AppRouteInbox.consume(using: self)
+            return
+        }
         #if DEBUG
         if SyntheticCatalogSeed.requested, !personal.has("source.\(SyntheticCatalogSeed.sourceID)") {
             let seed = SyntheticCatalogSeed.snapshot()
@@ -350,9 +381,7 @@ struct AppNotice: Identifiable {
         rebuild()
         showFirstFrame()
         let restoreState = launchSignposter.beginInterval("restoreState")
-        let revision = personal.revision
-        await personal.refreshCloudStatus()
-        if personal.revision != revision { rebuild() }
+        await refreshPersonalChoices(checkAccount: true)
         launchSignposter.endInterval("restoreState", restoreState)
         runFollowMigration()
         runAIJobsIfInputsChanged()
@@ -360,7 +389,7 @@ struct AppNotice: Identifiable {
         await restoreMissingSources()
         routingReady = true
         AppRouteInbox.consume(using: self)
-        if backgroundRefresh.registered && UIApplication.shared.applicationState == .active {
+        if backgroundRefresh.registered && AppActivity.canRun {
             Task { await self.refreshDueSources() }
         }
     }
@@ -368,8 +397,31 @@ struct AppNotice: Identifiable {
     private func showFirstFrame() {
         guard loading else { return }
         loading = false
-        showSetup = !personal.value("setup.complete", default: false)
+        showSetup = sources.isEmpty && !personal.value("setup.complete", default: false)
         launchTimeline.mark(.firstInteractive)
+    }
+
+    /// An iCloud import can finish after the first frame. Apply the values to
+    /// both active players as well as to views that read the personal store.
+    private func applyPlaybackPreferences() {
+        let quality = StreamQuality(rawValue: personal.value("preferences.streamQuality", default: "Auto")) ?? .automatic
+        if playback.quality != quality { playback.quality = quality }
+        if secondPlayback.quality != quality { secondPlayback.quality = quality }
+    }
+
+    func refreshPersonalChoices(checkAccount: Bool = false) async {
+        guard !demo else { return }
+        let before = personal.revision, sports = personal.sportsRevision
+        if checkAccount { await personal.refreshCloudStatus() }
+        else { await personal.reloadInBackground() }
+        guard !demo, catalogReady, personal.revision != before else { return }
+        rebuild()
+        if sports != personal.sportsRevision { refreshSchedules() }
+    }
+
+    func checkCloudAndRestore() async {
+        await refreshPersonalChoices(checkAccount: true)
+        await restoreMissingSources()
     }
 
     /// Fills the published lineup from the launch snapshot until the full
@@ -474,6 +526,11 @@ struct AppNotice: Identifiable {
             saveSportsItem(SportsLibraryItem(name: "NBA", kind: .league))
             try? personal.set("channel.sample.0.favorite", true)
         }
+        if !usesPersistentStorage, ProcessInfo.processInfo.arguments.contains("--demo-saved-titles") {
+            if let movie = SampleVOD.catalog.movies.first { toggleWatchLater(WatchLaterItem(movie)) }
+            if let show = SampleVOD.catalog.series.first { toggleWatchLater(WatchLaterItem(show)) }
+            toggleWatchLater(WatchLaterItem(itemID: "removed", kind: .movie, sourceID: SampleVOD.sourceID, title: "Removed Sample"))
+        }
         if ProcessInfo.processInfo.arguments.contains("--demo-sports-check") {
             for index in catalog.programs.indices where catalog.programs[index].guideID == "sports" {
                 catalog.programs[index].title = "Sample NBA Basketball · Knicks vs Celtics"
@@ -509,6 +566,9 @@ struct AppNotice: Identifiable {
     // the main actor and published together, so no view sees half an index.
     func rebuild(force: Bool = false, guideOnly: Bool = false) {
         let active = Set(sources.map(\.id))
+        applyPlaybackPreferences()
+        if !demo, showSetup, !active.isEmpty { showSetup = false }
+        if !waitingForKeychain.isEmpty { waitingForKeychain.formIntersection(active) }
         if importRequiresExistingSource, let importingSource, !active.contains(importingSource) { cancelImport() }
         if let source = secondPlayback.channel?.sourceID, !active.contains(source) { stopSecond() }
         if let source = playback.channel?.sourceID, !active.contains(source) { stopPlayback() }
@@ -610,7 +670,7 @@ struct AppNotice: Identifiable {
     /// Debounced so a burst of personal edits or a rebuild followed by game
     /// matching writes the snapshot once. Built from published state.
     private func saveLaunchSnapshot() {
-        guard !demo else { return }
+        guard usesPersistentStorage, !demo else { return }
         launchSnapshotTask?.cancel()
         let cache = cache
         guard !sources.isEmpty else { launchSnapshotTask = Task { await cache.removeLaunchSnapshot() }; return }
@@ -652,6 +712,7 @@ struct AppNotice: Identifiable {
     private func savePreparedStages(_ stages: PreparedStages) {
         guard !demo else { return }
         preparedStages = stages
+        guard usesPersistentStorage else { return }
         stagesSaveTask?.cancel()
         let cache = cache
         guard !sources.isEmpty else { stagesSaveTask = Task { await cache.removePreparedStages() }; return }
@@ -781,12 +842,12 @@ struct AppNotice: Identifiable {
         refreshingSource = !persistConfiguration
         let progress = SourceImportProgress(sourceName: source.name)
         importingSource = source.id; importProgress = progress
-        if resumesImports {
+        if usesPersistentStorage {
             PendingImport(source: source, secrets: persistConfiguration ? secrets : nil, existing: importRequiresExistingSource, kind: kind,
                           persistConfiguration: persistConfiguration, quiet: quiet, attempt: attempt).save()
         }
         importPaused = false; importCancelled = false; lastImportPaused = false
-        importLeftScreen = UIApplication.shared.applicationState == .background
+        importLeftScreen = AppActivity.isBackgrounded
         backgroundTime.begin("import")
         let (updates, continuation) = AsyncStream<ImportUpdate>.makeStream(bufferingPolicy: .bufferingNewest(1))
         importTask = Task { () -> Bool in
@@ -798,7 +859,7 @@ struct AppNotice: Identifiable {
                 lastImportPaused = paused
                 backgroundTime.end("import")
                 // Already back on screen: pick up where it stopped.
-                if paused, UIApplication.shared.applicationState == .active { Task { await self.resumeInterruptedImport() } }
+                if paused, AppActivity.canRun { Task { await self.resumeInterruptedImport() } }
             }
             do {
                 // A picked playlist is kept first, so a resumed import can read it again.
@@ -843,9 +904,10 @@ struct AppNotice: Identifiable {
                     try personal.set(sourceKey, updated)
                 }
                 demo = false; catalog = next
+                waitingForKeychain.remove(source.id)
                 // Saved: from here a pause or a closed app loses nothing, so the
                 // rest finishes rather than being cancelled.
-                if resumesImports { PendingImport.clear() }
+                if usesPersistentStorage { PendingImport.clear() }
                 if !personal.value("setup.complete", default: false) { try? personal.set("setup.complete", true) }
                 rebuild(force: true, guideOnly: kind == .guide && !persistConfiguration)
                 await waitForCatalog()
@@ -856,14 +918,14 @@ struct AppNotice: Identifiable {
                 // Stopped by iOS in the background, or a connection the trip away
                 // dropped: try again on return, a few times at most.
                 let interrupted = !importCancelled && (importPaused || (importLeftScreen && Self.isTransient(error)))
-                if interrupted, resumesImports, attempt < PendingImport.maxAttempts { paused = true; return false }
+                if interrupted, usesPersistentStorage, attempt < PendingImport.maxAttempts { paused = true; return false }
                 if interrupted {
                     refreshMessage = "\(source.name) couldn’t finish updating in the background."
                     if !quiet { inform("Import didn’t finish", "\(source.name) kept stopping while mySportly was in the background. Keep the app open and try again.") }
                 } else if !(error is CancellationError), !Task.isCancelled {
                     refreshMessage = safeError(error); if !quiet { inform("Couldn’t connect", safeError(error)) }
                 }
-                if resumesImports { PendingImport.clear() }
+                if usesPersistentStorage { PendingImport.clear() }
                 // A new source that never finished leaves no playlist behind.
                 if playlist != nil, !personal.has(sourceKey) { try? await cache.removePlaylist(source.id) }
             }
@@ -875,7 +937,7 @@ struct AppNotice: Identifiable {
     /// Starts again the import iOS paused in the background, or the one still
     /// running when the app was closed.
     func resumeInterruptedImport() async {
-        guard resumesImports, catalogReady, importTask == nil, let pending = PendingImport.load() else { return }
+        guard usesPersistentStorage, catalogReady, importTask == nil, let pending = PendingImport.load() else { return }
         let saved = sources.contains { $0.id == pending.source.id }
         // An edit or refresh of a source removed meanwhile isn't brought back.
         guard saved || !pending.existing,
@@ -924,8 +986,15 @@ struct AppNotice: Identifiable {
         guard catalogReady, !demo else { return }
         await waitForCatalog()
         for source in sources where sourceChannelCounts[source.id, default: 0] == 0 && !attemptedRestores.contains(source.id) {
-            guard importTask == nil, let secrets = try? await catalogWork({ try KeychainStore.credentials(source.id) }),
-                  !Task.isCancelled, importTask == nil, sources.contains(where: { $0.id == source.id }) else { continue }
+            guard importTask == nil, !Task.isCancelled else { return }
+            let secrets = try? await catalogWork { try KeychainStore.credentials(source.id) }
+            guard !Task.isCancelled, !demo, importTask == nil, sources.contains(source),
+                  sourceChannelCounts[source.id, default: 0] == 0, !attemptedRestores.contains(source.id) else { continue }
+            guard let secrets else {
+                if personal.cloudConfigured { waitingForKeychain.insert(source.id) }
+                continue
+            }
+            waitingForKeychain.remove(source.id)
             attemptedRestores.insert(source.id)
             connect(source, secrets: secrets, persistConfiguration: false)
             _ = await importTask?.value
@@ -1402,13 +1471,28 @@ struct AppNotice: Identifiable {
         if error is DecodingError { return "The source returned data in an unexpected format. Check your provider details." }
         return (error as? LocalizedError)?.errorDescription ?? "The operation couldn’t be completed. Your saved choices were retained."
     }
+    func openGuide() {
+        #if os(macOS)
+        openSection(.guide)
+        #else
+        selectedTab = .home
+        homeDestination = .guide
+        #endif
+    }
+
     func route(_ url: URL) {
         guard url.scheme == "mysportly" else { return }
         let values = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
         let id = values.first { $0.name == "id" }?.value
         switch url.host {
-        case "guide": selectedTab = .home; homeDestination = .guide
-        case "search": searchRequest = values.first { $0.name == "query" }?.value ?? ""; selectedTab = .search
+        case "guide": openGuide()
+        case "search":
+            searchRequest = values.first { $0.name == "query" }?.value ?? ""
+            #if os(macOS)
+            openSection(.search)
+            #else
+            selectedTab = .search
+            #endif
         case "refresh": selectedTab = .home; Task { await refreshDueSources(force: true) }
         default: break
         }
